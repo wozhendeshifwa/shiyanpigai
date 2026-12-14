@@ -1,0 +1,124 @@
+# -*- coding: utf-8 -*-
+"""批次的文件系统 adapter：把目录读成 `scripts.audit` 认的值。
+
+PDF 读取集中在这里，`audit.py` 因此保持纯函数。红墨判定带容差，实测依据写在
+`_is_red_ink` 上方。
+"""
+from __future__ import annotations
+
+import glob
+import os
+import re
+from typing import Iterable, List, Optional, Sequence
+
+import pymupdf
+
+from . import gradebook
+from .audit import CoverFacts, Gradebook, Submission
+
+# 保留批次读取入口原有的成绩单常量。
+COLUMN_BY_EXPERIMENT = gradebook.COLUMN_BY_EXPERIMENT
+FIRST_DATA_ROW = gradebook.FIRST_DATA_ROW
+
+# 文件名里的实验号：「学号_姓名_实验N报告.pdf」，分隔符有 _ 和 - 两种
+# （实测 289 份里 288 份用 `_`，1 份用 `-`）。
+NAME_PATTERN = re.compile(r"^(\d{12})[_-](.+?)[_-]实验\s*(\d+)")
+SCORE_PATTERN = re.compile(r"最终得分\s*[：:]\s*(\d+)")
+SIGNATURE_NAME = "徐海燕"
+COMMENT_HEADER = "批改意见"
+
+
+def _is_red_ink(color: int) -> bool:
+    """封面红字判定。
+
+    各批用的红不一样：实验一、二是 #ff0000，实验三是 #c20000（实测）。
+    精确匹配 #ff0000 在实验三命中 0/97，所以按「偏红」判定而不是等值比较。
+    """
+    red, green, blue = (color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF
+    return red > 120 and green < 90 and blue < 90
+
+
+def read_cover(path: str) -> CoverFacts:
+    """读一份批改副本的首页。"""
+    document = pymupdf.open(path)
+    try:
+        page = document[0]
+        text = page.get_text()
+        printed = _read_printed_score(page)
+        match = SCORE_PATTERN.search(text)
+        return CoverFacts(
+            has_comment=COMMENT_HEADER in text,
+            has_signature=SIGNATURE_NAME in text,
+            final_score=int(match.group(1)) if match else None,
+            printed_score=printed,
+            page_count=document.page_count,
+        )
+    finally:
+        document.close()
+
+
+def _read_printed_score(page) -> Optional[int]:
+    """封面「分数」格那枚红字：偏红、≥14pt、纯数字（各批实测恰好一个）。"""
+    candidates = set()
+    for block in page.get_text("dict")["blocks"]:
+        if block["type"] != 0:
+            continue
+        for line in block["lines"]:
+            for span in line["spans"]:
+                text = span["text"].strip()
+                if (
+                    text.isdigit()
+                    and len(text) <= 3
+                    and span["size"] >= 14
+                    and _is_red_ink(span["color"])
+                ):
+                    candidates.add(int(text))
+    # 多于一个说明这一页还有别的红数字，不猜。
+    return candidates.pop() if len(candidates) == 1 else None
+
+
+def read_submissions(submitted_dirs: Sequence[str], graded_dir: str) -> List[Submission]:
+    """把若干提交目录 + 一个批改目录读成 `Submission` 列表。
+
+    多个提交目录用于「5 班 + 6 班 + 补批」这种情形，按文件名合并。
+    """
+    graded_index = {
+        os.path.basename(path): path for path in glob.glob(os.path.join(graded_dir, "*.pdf"))
+    }
+
+    submissions: List[Submission] = []
+    for directory in submitted_dirs:
+        for path in sorted(glob.glob(os.path.join(directory, "*.pdf"))):
+            filename = os.path.basename(path)
+            match = NAME_PATTERN.match(filename)
+            sid = match.group(1) if match else None
+            experiment_no = int(match.group(3)) if match else None
+            stem = os.path.splitext(filename)[0]
+            graded_path = graded_index.get(stem + "_批改.pdf")
+            submissions.append(
+                Submission(
+                    filename=filename,
+                    sid=sid,
+                    experiment_no=experiment_no,
+                    graded=read_cover(graded_path) if graded_path else None,
+                    original_pages=_page_count(path),
+                )
+            )
+    return submissions
+
+
+def _page_count(path: str) -> Optional[int]:
+    document = pymupdf.open(path)
+    try:
+        return document.page_count
+    finally:
+        document.close()
+
+
+def graded_filenames(graded_dir: str) -> List[str]:
+    return sorted(os.path.basename(path) for path in glob.glob(os.path.join(graded_dir, "*.pdf")))
+
+
+def read_gradebook(xlsx_path: str, experiments: Iterable[int] = range(1, 7)) -> Gradebook:
+    """读取批次校验所需的实验列。"""
+    return Gradebook(by_experiment=gradebook.read_columns(xlsx_path, experiments))
