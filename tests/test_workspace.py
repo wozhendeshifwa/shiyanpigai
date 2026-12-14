@@ -79,7 +79,7 @@ def test_reviews_align_with_entries(tmp_path):
 # --- 校验：每条规则一个用例 ------------------------------------------------
 
 def test_missing_draft_is_reported(tmp_path):
-    root = make_workspace(tmp_path, [roster_entry(1), roster_entry(2)], {1: draft(1)})
+    root = make_workspace(tmp_path, [roster_entry(1), roster_entry(2, sid="000000001003")], {1: draft(1)})
     with pytest.raises(WorkspaceError, match="002"):
         load_workspace(root)
 
@@ -240,6 +240,7 @@ def assert_invalid_entry_skipped(root, field):
     ("layout", []),
     ("layout", 5.0),
     ("detail", {}),
+    ("questions", []),
     ("questions", [0, []]),
     ("questions", [-2, False]),
     ("questions", None),
@@ -279,6 +280,33 @@ def test_bad_roster_fields_are_not_coerced(tmp_path, field, value):
     roster = [bad, roster_entry(2, sid="000000001003")]
     root = make_workspace(tmp_path, roster, {1: draft(), 2: draft(2)})
     assert_invalid_entry_skipped(root, field)
+
+
+@pytest.mark.parametrize("filename", [
+    "000000001009_样本_实验3报告.pdf",
+    "../000000001002_样本_实验3报告.pdf",
+    "subdir\\000000001002_样本_实验3报告.pdf",
+    "000000001002_样本_实验3报告.txt",
+])
+def test_roster_binds_a_plain_pdf_filename_to_its_sid(tmp_path, filename):
+    entry = roster_entry()
+    entry["filename"] = filename
+    root = make_workspace(tmp_path, [entry], {1: draft()})
+    with pytest.raises(WorkspaceError, match="filename"):
+        load_workspace(root)
+    assert not load_workspace(root, strict=False).entries
+
+
+@pytest.mark.parametrize("same_name", [False, True])
+def test_duplicate_identity_drops_both_ambiguous_rows(tmp_path, same_name):
+    first, second = roster_entry(1), roster_entry(2)
+    if not same_name:
+        second["filename"] = second["filename"].replace("样本", "副本")
+    root = make_workspace(tmp_path, [first, second], {1: draft(), 2: draft(2)})
+    with pytest.raises(WorkspaceError, match="sid"):
+        load_workspace(root)
+    collected = load_workspace(root, strict=False)
+    assert not collected.entries and not collected.reviews
 
 
 def test_roster_collects_missing_fields_non_objects_and_ambiguous_ids(tmp_path):

@@ -19,21 +19,17 @@ import json
 import math
 import re
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-from .adapters import LAB3_QUESTION_POINTS, LAB3_RECORD_POINTS
-from .score import Review, raw_score
+from .adapters import from_lab3_draft
+from .batchio import NAME_PATTERN
+from .gradebook import SID_PATTERN
+from .score import Review, ReviewError, raw_score
 
 ROSTER_NAME = "清点.json"
 DRAFT_DIR = "复核草稿"
 DRAFT_PATTERN = re.compile(r"^(\d{3})\.json$")
-SID_PATTERN = re.compile(r"^\d{12}$")
-
-_TO_QUESTION = {points: level for level, points in LAB3_QUESTION_POINTS.items()}
-_TO_RECORD = {points: level for level, points in LAB3_RECORD_POINTS.items()}
-LAYOUT_LEVELS = {5: "tidy", 0: "untidy"}
-DETAIL_BONUS = {10: True, 0: False}
 
 
 class WorkspaceError(ValueError):
@@ -142,6 +138,7 @@ def _read_roster(root: Path, problems: List[str]) -> Dict[int, Optional[Dict[str
         raise WorkspaceError(f"{ROSTER_NAME} 应是非空数组")
     # 有编号但清点信息无效时，仍检查对应的草稿，避免误报为多余草稿。
     roster: Dict[int, Optional[Dict[str, Any]]] = {}
+    seen_sids: Dict[str, int] = {}
     for index, entry in enumerate(data):
         label = f"{ROSTER_NAME}[{index}]"
         if not isinstance(entry, dict):
@@ -154,8 +151,13 @@ def _read_roster(root: Path, problems: List[str]) -> Dict[int, Optional[Dict[str
         pages = entry.get("pages")
         if not isinstance(sid, str) or not SID_PATTERN.fullmatch(sid):
             problems.append(f"{label} sid 应为 12 位数字字符串")
-        if not isinstance(filename, str) or not filename.strip():
-            problems.append(f"{label} filename 应为非空字符串")
+        if (not isinstance(filename, str) or PureWindowsPath(filename).name != filename
+                or ":" in filename or "\0" in filename or not filename.lower().endswith(".pdf")):
+            problems.append(f"{label} filename 应为不含路径的 PDF 文件名")
+        else:
+            match = NAME_PATTERN.match(filename)
+            if not match or match.group(1) != sid:
+                problems.append(f"{label} filename 与清点中的 sid 不对应")
         if type(pages) is not int or pages <= 0:
             problems.append(f"{label} pages 应为正整数")
         if "cls" in entry and type(entry["cls"]) is not int:
@@ -165,6 +167,12 @@ def _read_roster(root: Path, problems: List[str]) -> Dict[int, Optional[Dict[str
             continue
         if number in roster:
             problems.append(f"{label} id 重复")
+        if isinstance(sid, str) and SID_PATTERN.fullmatch(sid):
+            if sid in seen_sids:
+                problems.append(f"{label} sid 重复")
+                roster[seen_sids[sid]] = None
+            else:
+                seen_sids[sid] = number
         roster[number] = entry if len(problems) == before else None
     return roster
 
@@ -208,28 +216,15 @@ def _parse_review(
     if type(draft.get("id")) is not int or draft["id"] != entry_id:
         problems.append(f"{label} 草稿里的 id 与文件名不符")
 
-    questions = draft.get("questions")
-    if not isinstance(questions, list):
-        problems.append(f"{label} questions 不是数组")
-    else:
-        for index, points in enumerate(questions):
-            if type(points) is not int or points not in _TO_QUESTION:
-                problems.append(f"{label} questions[{index}] 不在 {sorted(_TO_QUESTION)}")
-
-    for key, levels in (
-        ("record", _TO_RECORD), ("layout", LAYOUT_LEVELS), ("detail", DETAIL_BONUS),
-    ):
-        value = draft.get(key)
-        if type(value) is not int or value not in levels:
-            problems.append(f"{label} {key} 不在 {sorted(levels)}")
-
-    valid = len(problems) == before
     if "raw" not in draft:
         problems.append(f"{label} 缺少 raw")
-    if not valid:
+    try:
+        review = from_lab3_draft(draft, label=label)
+    except ReviewError as error:
+        problems.extend(str(error).splitlines())
         return None
-
-    review = _build_review(draft, label)
+    if len(problems) != before:
+        return None
     if "raw" in draft and draft["raw"] != raw_score(review):
         problems.append(f"{label} raw 与细则重算的结果不一致")
     return review
@@ -290,17 +285,6 @@ def _notes(
                 anchor = (float(x0), float(y0), float(x1), float(y1))
             notes.append(Note(page=page, rect=anchor, text=text))
     return tuple(notes)
-
-
-def _build_review(draft: Mapping[str, Any], label: str) -> Review:
-    return Review(
-        report_id=label,
-        record_level=_TO_RECORD[draft["record"]],
-        questions=tuple(_TO_QUESTION[points] for points in draft["questions"]),
-        layout=LAYOUT_LEVELS[draft["layout"]],
-        excellent=DETAIL_BONUS[draft["detail"]],
-        tables=None,      # 实验三的草稿没有表格状态，批改人已把表缺项折进题分
-    )
 
 
 def draft_path(root: Path | str, entry_id: int) -> Path:

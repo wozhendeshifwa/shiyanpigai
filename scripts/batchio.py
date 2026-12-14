@@ -11,8 +11,6 @@ import os
 import re
 from typing import Iterable, List, Optional, Sequence
 
-import pymupdf
-
 from . import gradebook
 from .audit import CoverFacts, Gradebook, Submission
 
@@ -40,6 +38,8 @@ def _is_red_ink(color: int) -> bool:
 
 def read_cover(path: str) -> CoverFacts:
     """读一份批改副本的首页。"""
+    import pymupdf
+
     document = pymupdf.open(path)
     try:
         page = document[0]
@@ -119,6 +119,8 @@ def read_submissions(submitted_dirs: Sequence[str], graded_dir: str) -> List[Sub
 
 
 def _page_count(path: str) -> Optional[int]:
+    import pymupdf
+
     document = pymupdf.open(path)
     try:
         return document.page_count

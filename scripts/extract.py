@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import glob
 import os
-import re
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple
 
 import pymupdf
 
-# 文件名：学号_姓名_实验N报告.pdf，分隔符有 _ 和 - 两种
-NAME_PATTERN = re.compile(r"^(\d{12})[_-](.+?)[_-]实验\s*(\d+)")
+from .batchio import NAME_PATTERN
 
 # 截图判定：太小的是图标/印章，页首一小块是模板 logo
 MIN_SHOT_AREA = 4000
