@@ -287,6 +287,7 @@ def test_bad_roster_fields_are_not_coerced(tmp_path, field, value):
     "../000000001002_样本_实验3报告.pdf",
     "subdir\\000000001002_样本_实验3报告.pdf",
     "000000001002_样本_实验3报告.txt",
+    "000000001002_样本_实验3报告_批改.pdf",
 ])
 def test_roster_binds_a_plain_pdf_filename_to_its_sid(tmp_path, filename):
     entry = roster_entry()
@@ -307,6 +308,32 @@ def test_duplicate_identity_drops_both_ambiguous_rows(tmp_path, same_name):
         load_workspace(root)
     collected = load_workspace(root, strict=False)
     assert not collected.entries and not collected.reviews
+
+
+def test_mixed_experiments_cannot_be_calibrated_together(tmp_path):
+    a, b = roster_entry(), roster_entry(2, sid="000000001003")
+    b["filename"] = b["filename"].replace("实验3", "实验2")
+    root = make_workspace(tmp_path, [a, b], {1: draft(), 2: draft(2, questions=(0,) * 4)})
+    with pytest.raises(WorkspaceError, match="混合"):
+        load_workspace(root)
+    assert not load_workspace(root, strict=False).entries
+
+
+@pytest.mark.parametrize("experiment", [1, 2, 3])
+def test_known_question_count_prevents_missing_deductions(tmp_path, experiment):
+    entry = roster_entry()
+    entry["filename"] = entry["filename"].replace("实验3", f"实验{experiment}")
+    root = make_workspace(tmp_path, [entry], {1: draft(questions=(0,))})
+    with pytest.raises(WorkspaceError, match="题数"):
+        load_workspace(root)
+    assert not load_workspace(root, strict=False).reviews
+
+
+def test_new_experiment_can_have_a_different_question_count(tmp_path):
+    entry = roster_entry()
+    entry["filename"] = entry["filename"].replace("实验3", "实验4")
+    root = make_workspace(tmp_path, [entry], {1: draft(questions=(0, 0))})
+    assert len(load_workspace(root).reviews) == 1
 
 
 def test_roster_collects_missing_fields_non_objects_and_ambiguous_ids(tmp_path):

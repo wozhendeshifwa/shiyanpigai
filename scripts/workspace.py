@@ -84,7 +84,8 @@ def load_workspace(root: Path | str, *, strict: bool = True) -> Workspace:
     problems: List[str] = []
     entries: List[Entry] = []
     reviews: List[Review] = []
-    roster = _read_roster(root, problems)
+    roster, experiment = _read_roster(root, problems)
+    expected_count = {1: 4, 2: 4, 3: 5}.get(experiment) if experiment is not None else None
     drafts, on_disk = _read_drafts(root, problems)
 
     for missing in sorted(roster.keys() - on_disk):
@@ -97,6 +98,9 @@ def load_workspace(root: Path | str, *, strict: bool = True) -> Workspace:
         draft = drafts[number]
         label = f"{number:03d}" if record is None else f"{number:03d}（{record['sid']}）"
         review = _parse_review(draft, label, number, problems)
+        if review is not None and expected_count is not None and len(review.questions) != expected_count:
+            problems.append(f"{label} 实验{experiment}的题数应为 {expected_count}，漏答也应逐题记录")
+            review = None
         lines = _cover_lines(draft, label, problems)
         pages = record["pages"] if record is not None else None
         notes = _notes(draft.get("notes"), pages, label, problems)
@@ -132,13 +136,16 @@ def _read_json(path: Path) -> Any:
         raise WorkspaceError(f"{path.name} 不是可读取的 UTF-8 JSON") from None
 
 
-def _read_roster(root: Path, problems: List[str]) -> Dict[int, Optional[Dict[str, Any]]]:
+def _read_roster(
+    root: Path, problems: List[str],
+) -> Tuple[Dict[int, Optional[Dict[str, Any]]], Optional[int]]:
     data = _read_json(root / ROSTER_NAME)
     if not isinstance(data, list) or not data:
         raise WorkspaceError(f"{ROSTER_NAME} 应是非空数组")
     # 有编号但清点信息无效时，仍检查对应的草稿，避免误报为多余草稿。
     roster: Dict[int, Optional[Dict[str, Any]]] = {}
     seen_sids: Dict[str, int] = {}
+    experiments: set[int] = set()
     for index, entry in enumerate(data):
         label = f"{ROSTER_NAME}[{index}]"
         if not isinstance(entry, dict):
@@ -158,6 +165,12 @@ def _read_roster(root: Path, problems: List[str]) -> Dict[int, Optional[Dict[str
             match = NAME_PATTERN.match(filename)
             if not match or match.group(1) != sid:
                 problems.append(f"{label} filename 与清点中的 sid 不对应")
+            elif filename.lower().endswith("_批改.pdf"):
+                problems.append(f"{label} filename 不能用批改副本代替原件")
+            elif match.group(3) not in {"1", "2", "3", "4", "5", "6"}:
+                problems.append(f"{label} filename 实验号应为 1 至 6")
+            else:
+                experiments.add(int(match.group(3)))
         if type(pages) is not int or pages <= 0:
             problems.append(f"{label} pages 应为正整数")
         if "cls" in entry and type(entry["cls"]) is not int:
@@ -174,7 +187,11 @@ def _read_roster(root: Path, problems: List[str]) -> Dict[int, Optional[Dict[str
             else:
                 seen_sids[sid] = number
         roster[number] = entry if len(problems) == before else None
-    return roster
+    if len(experiments) > 1:
+        problems.append("清点混合了不同实验，不能在同一批次校准")
+        for number in roster:
+            roster[number] = None
+    return roster, next(iter(experiments)) if len(experiments) == 1 else None
 
 
 def _read_drafts(
