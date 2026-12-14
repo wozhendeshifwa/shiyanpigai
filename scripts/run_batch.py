@@ -17,6 +17,8 @@ import re
 import sys
 from pathlib import Path
 
+import pymupdf
+
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -32,7 +34,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="跑一个批次：算分 + 盖章 + 写校准结果")
     parser.add_argument("--workspace", required=True, type=Path, help="含 清点.json 与 复核草稿/")
     parser.add_argument("--source", required=True, type=Path, nargs="+",
-                        help="原件 PDF 目录，可传多个（5 班 + 6 班 + 补批）")
+                        help="原件 PDF 目录，可传多个班级和补批目录")
     parser.add_argument("--out", required=True, type=Path, help="输出目录（必须是新目录或空目录）")
     parser.add_argument("--signature", type=Path, help="手写签名 PNG")
     parser.add_argument("--target-mean", type=float, default=91.0)
@@ -70,17 +72,17 @@ def main(argv=None) -> int:
 
     failures = []
     written = 0
-    for entry, review, final in zip(workspace.entries, workspace.reviews, finals):
+    for entry, final in zip(workspace.entries, finals):
         try:
-            document = _render(args, entry, final)
+            source = _find_source(args.source, entry.filename)
+            with pymupdf.open(source) as document:
+                _render(document, args, entry, final)
+                if args.apply:
+                    target = args.out / (Path(entry.filename).stem + "_批改.pdf")
+                    document.save(target, garbage=3, deflate=True)
+                    written += 1
         except (StampError, FileNotFoundError) as error:
             failures.append((entry.label, str(error)))
-            continue
-        if args.apply:
-            target = args.out / (Path(entry.filename).stem + "_批改.pdf")
-            document.save(target, garbage=3, deflate=True)
-            written += 1
-        document.close()
 
     if args.apply:
         _write_calibration(args.out / "校准结果.json", workspace, finals)
@@ -93,23 +95,14 @@ def main(argv=None) -> int:
     return 1 if failures else 0
 
 
-def _render(args, entry: Entry, final: int):
-    import pymupdf
-
+def _render(document: pymupdf.Document, args, entry: Entry, final: int) -> None:
     from scripts.notes import add_notes
-
-    source = _find_source(args.source, entry.filename)
-    document = pymupdf.open(source)
 
     # 先写正文批注：它可能因为放不下而需要回写到封面批改意见里。
     note_report = add_notes(document, entry.notes)
     comment = list(entry.comment_lines)
     # 注释序号指回原草稿，不按页码或文字匹配，同页多条也能取到各自的坐标。
-    if note_report.annotations:
-        insert_at = next((i for i, line in enumerate(comment) if "最终得分" in line), len(comment))
-        comment[insert_at:insert_at] = [
-            _cover_feedback(entry.notes[index]) for _, index in note_report.annotations
-        ]
+    comment.extend(_cover_feedback(entry.notes[index]) for _, index in note_report.annotations)
 
     marks = CoverMarks(
         score=final,
@@ -117,7 +110,6 @@ def _render(args, entry: Entry, final: int):
         comment=tuple(comment) if comment else None,
     )
     stamp(document, marks, overrides=_overrides(entry), report_id=entry.sid)
-    return document
 
 
 def _cover_feedback(note: Note) -> str:

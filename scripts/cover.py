@@ -21,7 +21,7 @@ from typing import List, Mapping, Optional, Sequence, Tuple
 
 import pymupdf
 
-from .batchio import COMMENT_HEADER, SIGNATURE_NAME
+from .batchio import COMMENT_HEADER, SCORE_PATTERN, SIGNATURE_NAME
 
 # 深红色接近签字笔，打印时不会过艳。
 RED = (0.76, 0.0, 0.0)
@@ -303,8 +303,14 @@ def _draw_comment(page, lines: Sequence[str], score: Optional[int], override_top
     漏了会让整批校验失败。
     """
     body = list(lines)
-    if score is not None and not any("最终得分" in line for line in body):
-        body.append(f"最终得分：{score}")
+    if score is not None:
+        # 正文回写可能提到「最终得分」，仅把独立的分数行移至末尾。
+        for i, line in enumerate(body):
+            if SCORE_PATTERN.fullmatch(line.strip()):
+                body.append(body.pop(i))
+                break
+        else:
+            body.append(f"最终得分：{score}")
     text = "\n".join([COMMENT_HEADER, *body])
     margin = 96
     width = page.rect.width - 2 * margin

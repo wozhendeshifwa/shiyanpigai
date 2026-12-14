@@ -177,7 +177,7 @@ def test_body_notes_reach_the_pdf(tmp_path):
 @needs_font
 def test_crowded_page_copies_only_unplaced_feedback_to_the_cover(tmp_path):
     known = "截图漏了接口名，请补上接口名。"
-    unknown = "地址模糊，请重新截取。"
+    unknown = "只显示最终得分，请补过程截图。"
     normal = "请核对协议顺序。"
     notes = [
         [2, [80, 300, 500, 340], known],
@@ -196,7 +196,7 @@ def test_crowded_page_copies_only_unplaced_feedback_to_the_cover(tmp_path):
         assert f"第2页截图位置（80,300,500,340）：{known}" in cover
         assert f"第2页截图位置未提供：{unknown}" in cover
         assert normal not in cover and document[2].search_for(normal)
-        assert cover.index(unknown) < cover.index("最终得分")
+        assert cover.index(unknown) < cover.index("最终得分：91")
 
 
 @needs_font
