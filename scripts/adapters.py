@@ -5,9 +5,9 @@
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
-from .score import Review
+from .score import Review, ReviewError
 
 
 # --- lab 2：字符串枚举，4 题固定，带 tables ---------------------------------
@@ -19,13 +19,15 @@ def from_lab2(records: Sequence[Dict[str, Any]]) -> List[Review]:
     """`reviews_part1.json` / `reviews_part2.json` 的记录。"""
     reviews = []
     for record in records:
+        if not isinstance(record.get("excellent"), bool):
+            raise ReviewError("excellent 应为布尔值")
         reviews.append(
             Review(
                 report_id=str(record["index"]),
                 record_level=record["record_level"],
                 questions=tuple(record[key] for key in LAB2_QUESTIONS),
                 layout=record["layout"],
-                excellent=bool(record["excellent"]),
+                excellent=record["excellent"],
                 tables=record.get("tables"),
             )
         )
@@ -42,41 +44,43 @@ _TO_QUESTION = {points: level for level, points in LAB3_QUESTION_POINTS.items()}
 _TO_RECORD = {points: level for level, points in LAB3_RECORD_POINTS.items()}
 
 
-def from_lab3(drafts: Sequence[Dict[str, Any]]) -> List[Review]:
-    """`复核草稿/NNN.json` 的草稿。
+def from_lab3_draft(draft: Mapping[str, Any], *, label: str | None = None) -> Review:
+    """校验单份带分值的草稿，并将同份草稿中的字段错误一起报告。"""
+    number = draft.get("id")
+    if type(number) is not int or not 0 <= number <= 999:
+        raise ReviewError("草稿 id 应能对应三位草稿编号")
+    label = label or f"{number:03d}"
+    problems = []
+    questions = draft.get("questions")
+    if not isinstance(questions, list) or not questions:
+        problems.append(f"{label} questions 应为非空数组")
+    else:
+        for index, value in enumerate(questions):
+            if type(value) is not int or value not in _TO_QUESTION:
+                problems.append(f"{label} questions[{index}] 不在 {sorted(_TO_QUESTION)}")
 
-    `tables` 恒为 None：lab 3 的批改人已把表缺项折进题分，再让模块施加
-    「表缺项至少偏简」会双重扣分。
-    """
-    reviews = []
-    for draft in drafts:
-        questions = []
-        for index, points in enumerate(draft["questions"]):
-            if points not in _TO_QUESTION:
-                # 交给 score() 统一报错不划算：这里丢掉的是题号的定位信息。
-                raise ValueError(
-                    f"{draft['id']:03d} questions[{index}]={points!r} 不在 "
-                    f"{sorted(_TO_QUESTION)}"
-                )
-            questions.append(_TO_QUESTION[points])
-        record = draft["record"]
-        if record not in _TO_RECORD:
-            raise ValueError(
-                f"{draft['id']:03d} record={record!r} 不在 {sorted(_TO_RECORD)}"
-            )
-        if draft["layout"] not in (0, 5):
-            raise ValueError(f"{draft['id']:03d} layout={draft['layout']!r} 不是 0 或 5")
-        reviews.append(
-            Review(
-                report_id=f"{draft['id']:03d}",
-                record_level=_TO_RECORD[record],
-                questions=tuple(questions),
-                layout="tidy" if draft["layout"] == 5 else "untidy",
-                excellent=draft["detail"] == 10,
-                tables=None,
-            )
-        )
-    return reviews
+    for field, levels in (
+        ("record", _TO_RECORD), ("layout", (0, 5)), ("detail", (0, 10)),
+    ):
+        value = draft.get(field)
+        if type(value) is not int or value not in levels:
+            problems.append(f"{label} {field} 不在 {sorted(levels)}")
+    if problems:
+        raise ReviewError("\n".join(problems))
+
+    # 表格缺项已折入题分，避免再次扣分。
+    return Review(
+        report_id=label,
+        record_level=_TO_RECORD[draft["record"]],
+        questions=tuple(_TO_QUESTION[points] for points in draft["questions"]),
+        layout="tidy" if draft["layout"] == 5 else "untidy",
+        excellent=draft["detail"] == 10,
+        tables=None,
+    )
+
+
+def from_lab3(drafts: Sequence[Dict[str, Any]]) -> List[Review]:
+    return [from_lab3_draft(draft) for draft in drafts]
 
 
 def to_lab3_points(review: Review) -> Tuple[List[int], int, int, int]:

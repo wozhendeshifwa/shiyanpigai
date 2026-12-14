@@ -202,10 +202,28 @@ def test_raw_is_not_clamped():
     assert raw_score(review("x", "full", ("ok",) * 6, excellent=True)) == 85 + 5 + 10
 
 
+def test_invalid_excellence_is_not_silently_converted_into_a_bonus():
+    record = dict(index=1, record_level="full", q1="ok", q2="ok", q3="ok", q4="ok",
+                  layout="tidy", excellent="false", tables="complete")
+    with pytest.raises(ReviewError, match="excellent"):
+        score(from_lab2([record]))
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("detail", 9), ("detail", True), ("layout", False), ("record", {}),
+    ("questions", []), ("questions", [[]]),
+])
+def test_draft_adapter_rejects_illegal_values(key, value):
+    body = dict(id=1, record=0, questions=[0], layout=5, detail=0)
+    body[key] = value
+    with pytest.raises(ReviewError, match=key):
+        from_lab3([body])
+
+
 def test_table_rule_lowers_only_ok_questions():
     partial = review("x", "full", ("ok", "wrong", "missing"), tables="partial")
     _, params = score([partial])
-    assert params["raw_mean"] == 85 + 5 - 2 - 4 - 5
+    assert params["raw_mean"] == raw_score(partial) == 85 + 5 - 2 - 4 - 5
     # tables=None（lab 3）跳过该规则，不双扣。
     unknown = review("x", "full", ("ok",), tables=None)
     assert raw_score(unknown) == 85 + 5

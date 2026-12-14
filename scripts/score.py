@@ -92,7 +92,7 @@ def raw_score(review: Review) -> int:
     points += LAYOUT_BONUS if review.layout == "tidy" else 0
     points += EXCELLENT_BONUS if review.excellent else 0
     points -= RECORD_DEDUCTION[review.record_level]
-    points -= sum(QUESTION_DEDUCTION[level] for level in review.questions)
+    points -= sum(QUESTION_DEDUCTION[level] for level in _deductions_after_table_rule(review))
     return points
 
 
@@ -107,21 +107,6 @@ def _deductions_after_table_rule(review: Review) -> List[str]:
         return levels
     # 未作答的证据比表缺项强，不动它；只把「作答」降为「偏简」。
     return ["minor" if level == "ok" else level for level in levels]
-
-
-def _raw_scores(reviews: Sequence[Review]) -> List[int]:
-    raws = []
-    for review in reviews:
-        effective = Review(
-            report_id=review.report_id,
-            record_level=review.record_level,
-            questions=tuple(_deductions_after_table_rule(review)),
-            layout=review.layout,
-            excellent=review.excellent,
-            tables=review.tables,
-        )
-        raws.append(raw_score(effective))
-    return raws
 
 
 def _calibrate(raws: Sequence[int], target: float) -> Tuple[List[int], float, float]:
@@ -178,7 +163,7 @@ def score(
         raise ValueError("没有可评分的报告")
     _validate(reviews)
 
-    raws = _raw_scores(reviews)
+    raws = [raw_score(review) for review in reviews]
     finals, slope, shift = _calibrate(raws, target)
     final_mean = statistics.mean(finals)
 
