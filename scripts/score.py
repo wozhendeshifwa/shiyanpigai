@@ -126,12 +126,15 @@ def _calibrate(raws: Sequence[int], target: float) -> Tuple[List[int], float, fl
             for value in raws
         ]
 
-    # shift 的搜索步长决定了均值能贴多近；0.01 是因为分数是整数，
-    # 更细的步长只会让并列的 shift 更多，不改善结果。
-    shift = min(
-        (step / 100 for step in range(-175, 176)),
-        key=lambda candidate: (abs(statistics.mean(map_scores(candidate)) - target), abs(candidate)),
-    )
+    def distance(candidate: float) -> tuple[float, float]:
+        return abs(statistics.mean(map_scores(candidate)) - target), abs(candidate)
+
+    # 常规批次保持原有搜索范围。仅在低分被下限抬高、均值仍超标时扩搜。
+    shift = min((step / 100 for step in range(-175, 176)), key=distance)
+    if distance(shift)[0] > TARGET_TOLERANCE:
+        # 未平移时最高分不超过上限，向下平移整个分值区间即可覆盖下限。
+        steps = range((FLOOR - CEILING) * 100, -175)
+        shift = min((step / 100 for step in steps), key=distance)
     return map_scores(shift), slope, shift
 
 
@@ -161,6 +164,8 @@ def score(
     """
     if not reviews:
         raise ValueError("没有可评分的报告")
+    if not FLOOR <= target <= CEILING:
+        raise ValueError(f"目标均值必须在 {FLOOR} 至 {CEILING} 之间")
     _validate(reviews)
 
     raws = [raw_score(review) for review in reviews]

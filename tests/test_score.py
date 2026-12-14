@@ -174,6 +174,22 @@ def test_unhashable_levels_are_reported_together(record, layout):
     assert all(field in message for field in ("record_level", "questions[0]", "layout"))
 
 
+@pytest.mark.parametrize("target", [70, 80, 90])
+def test_custom_target_handles_a_low_outlier_without_breaking_order(target):
+    a = review("A", "brief", ("ok", "missing"), layout="tidy")
+    b = review("B", "empty", ("missing",) * 4, layout="untidy")
+    assert [raw_score(a), raw_score(b)] == [83, 55]
+    finals, params = score([a, b], target=target)
+    assert 70 <= finals[1] <= finals[0] <= 95
+    assert abs(params["target_delta"]) <= 0.5
+
+
+@pytest.mark.parametrize("target", [float("inf"), float("nan"), 69, 96])
+def test_unreachable_target_is_a_validation_error(target):
+    with pytest.raises(ValueError, match="目标"):
+        score([review()], target=target)
+
+
 def test_empty_batch_rejected():
     with pytest.raises(ValueError):
         score([])
