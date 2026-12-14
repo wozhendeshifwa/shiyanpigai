@@ -153,7 +153,8 @@ def test_crowded_page_retains_readable_annotations_and_reports_them_for_cover(wi
     with pymupdf.open(stream=data, filetype="pdf") as saved:
         page = saved[0]
         assert saved.page_count == 1
-        assert not page.get_text().strip()
+        text = page.get_text()
+        assert isinstance(text, str) and not text.strip()
         annotations = list(page.annots())
         assert [a.info["content"] for a in annotations] == texts
         assert all(page.rect.contains(a.rect) for a in annotations)

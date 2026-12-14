@@ -52,11 +52,15 @@ def read_reports(directories: Sequence[str]) -> List[Report]:
 def read_report(path: str) -> Report:
     filename = os.path.basename(path)
     match = NAME_PATTERN.match(filename)
-    document = pymupdf.open(path)
-    try:
-        pages = tuple(page.get_text() for page in document)
-        shots: List[Shot] = []
-        for number, page in enumerate(document, start=1):
+    pages: List[str] = []
+    shots: List[Shot] = []
+    with pymupdf.open(path) as document:
+        for index in range(document.page_count):
+            page = document[index]
+            text = page.get_text("text")
+            if not isinstance(text, str):
+                raise TypeError("PDF 页文本格式异常")
+            pages.append(text)
             for info in page.get_image_info():
                 x0, y0, x1, y1 = info["bbox"]
                 area = (x1 - x0) * (y1 - y0)
@@ -64,14 +68,12 @@ def read_report(path: str) -> Report:
                     continue
                 if y0 < HEADER_LOGO_BAND and area < HEADER_LOGO_AREA:
                     continue
-                shots.append(Shot(page=number, area=area))
-    finally:
-        document.close()
+                shots.append(Shot(page=index + 1, area=area))
     return Report(
         filename=filename,
         sid=match.group(1) if match else None,
         student=match.group(2) if match else None,
         experiment_no=int(match.group(3)) if match else None,
-        pages=pages,
+        pages=tuple(pages),
         shots=tuple(shots),
     )

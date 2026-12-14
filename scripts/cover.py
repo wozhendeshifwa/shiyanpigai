@@ -229,7 +229,7 @@ def _cell_right_of(page, label: pymupdf.Rect) -> Optional[pymupdf.Rect]:
     left, right = right_of[0], right_of[1]
     top = max([y for y in horizontal if y <= center_y], default=None)
     bottom = min([y for y in horizontal if y > center_y], default=None)
-    if None in (top, bottom) or right - left < 20 or bottom - top < 12:
+    if top is None or bottom is None or right - left < 20 or bottom - top < 12:
         return None
     return pymupdf.Rect(left, top, right, bottom)
 

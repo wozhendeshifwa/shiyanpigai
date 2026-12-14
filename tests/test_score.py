@@ -141,21 +141,22 @@ def test_lab2_batch_is_scorable(grading_data):
 
 # --- 8. 非法输入 -------------------------------------------------------------
 
-def test_missing_field_is_an_error_not_a_default():
+@pytest.mark.parametrize("record_level", [None, []])
+def test_missing_field_is_an_error_not_a_default(record_level):
     with pytest.raises(ReviewError, match="record_level"):
-        score([review(record_level=None)])
+        score([review(record_level=record_level)])
 
 
 def test_error_message_names_every_bad_report():
     batch = [
-        review("001", "bogus"),
-        review("058", "full", ("ok", "nonsense")),
-        review("097", "full", ("ok",), layout="Tidy"),
+        review("sample-A", "bogus"),
+        review("sample-B", "full", ("ok", "nonsense")),
+        review("sample-C", "full", ("ok",), layout="Tidy"),
     ]
     with pytest.raises(ReviewError) as caught:
         score(batch)
     message = str(caught.value)
-    assert "001" in message and "058" in message and "097" in message
+    assert all(label in message for label in ("sample-A", "sample-B", "sample-C"))
     assert "questions[1]" in message
 
 
@@ -165,9 +166,10 @@ def test_invalid_table_state_is_a_review_error(tables):
         score([review("sample", tables=tables)])
 
 
-def test_unhashable_levels_are_reported_together():
+@pytest.mark.parametrize(("record", "layout"), [({}, []), ([], {})])
+def test_unhashable_levels_are_reported_together(record, layout):
     with pytest.raises(ReviewError) as caught:
-        score([review("sample", record_level={}, questions=([],), layout=[])])
+        score([review("sample", record_level=record, questions=([],), layout=layout)])
     message = str(caught.value)
     assert all(field in message for field in ("record_level", "questions[0]", "layout"))
 

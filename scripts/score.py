@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import statistics
 from dataclasses import dataclass
-from typing import Dict, List, Sequence, Tuple
+from typing import List, Sequence, Tuple, TypedDict
 
 # --- 评分细则（docs/grading/lab-reports.md「评分细则」「执行口径」）-----------
 
@@ -150,9 +150,21 @@ def _calibrate(raws: Sequence[int], target: float) -> Tuple[List[int], float, fl
     return map_scores(shift), slope, shift
 
 
+class ScoreSummary(TypedDict):
+    n: int
+    raw_mean: float
+    final_mean: float
+    target_delta: float
+    slope: float
+    shift: float
+    target: float
+    clamp: list[int]
+    n_at_ceiling: int
+
+
 def score(
     reviews: Sequence[Review], *, target: float = DEFAULT_TARGET
-) -> Tuple[List[int], Dict[str, object]]:
+) -> Tuple[List[int], ScoreSummary]:
     """把一批批改结论算成最终分。
 
     :param reviews: canonical 形状的批改结论，顺序即输出的顺序。
@@ -170,7 +182,7 @@ def score(
     finals, slope, shift = _calibrate(raws, target)
     final_mean = statistics.mean(finals)
 
-    params: Dict[str, object] = {
+    params: ScoreSummary = {
         "n": len(finals),
         "raw_mean": round(statistics.mean(raws), 4),
         "final_mean": round(final_mean, 4),
@@ -181,8 +193,7 @@ def score(
         "clamp": [FLOOR, CEILING],
         "n_at_ceiling": finals.count(CEILING),
     }
-    # 不变量 2、3、4：与其在下游发现，不如在这里就炸。用显式 raise 而不是
-    # assert —— `python -O` 会把 assert 整段删掉，而那正是本仓库要消除的毛病。
+    # 显式检查在 Python 优化模式下也生效。
     _check_invariants(raws, finals, target)
     return finals, params
 

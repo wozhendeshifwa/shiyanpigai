@@ -284,7 +284,10 @@ def _notes(
         if not isinstance(text, str) or not text.strip():
             problems.append(f"{name} 文字为空")
         if len(problems) == before:
-            anchor = None if rect is None else tuple(float(v) for v in rect)
+            anchor = None
+            if rect is not None:
+                x0, y0, x1, y1 = rect
+                anchor = (float(x0), float(y0), float(x1), float(y1))
             notes.append(Note(page=page, rect=anchor, text=text))
     return tuple(notes)
 

@@ -28,8 +28,8 @@ from scripts.audit import (
 LABEL = "000000001001"
 
 
-def cover(has_comment=True, has_signature=True, final_score=91, printed_score=91,
-          page_count=6):
+def cover(has_comment=True, has_signature=True, final_score=91, printed_score: int | None = 91,
+          page_count: int | None = 6):
     return CoverFacts(
         has_comment=has_comment,
         has_signature=has_signature,
@@ -40,12 +40,12 @@ def cover(has_comment=True, has_signature=True, final_score=91, printed_score=91
 
 
 def submission(filename=f"{LABEL}_样本_实验2报告.pdf", sid=LABEL, experiment_no=2,
-               graded="default"):
+               graded: CoverFacts | None = cover()):
     return Submission(
         filename=filename,
         sid=sid,
         experiment_no=experiment_no,
-        graded=cover() if graded == "default" else graded,
+        graded=graded,
     )
 
 
@@ -242,8 +242,10 @@ def _synthetic_batch(tmp_path):
 
     xlsx = tmp_path / "计算机网络实验报告成绩单.xlsx"
     workbook = openpyxl.Workbook()
-    workbook.active["A3"] = LABEL
-    workbook.active["D3"] = 91
+    sheet = workbook.active
+    assert sheet is not None
+    sheet["A3"] = LABEL
+    sheet["D3"] = 91
     workbook.save(xlsx)
     workbook.close()
     return submitted, graded, xlsx

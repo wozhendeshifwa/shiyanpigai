@@ -68,6 +68,7 @@ def page_text(document):
 # --- 定位：矩形线与线段线都要认 ---------------------------------------------
 
 @pytest.mark.parametrize("boxes", ["re", "l"])
+@needs_font
 def test_locates_cell_drawn_as_rect_or_line(boxes):
     """真实封面的表格线大多是矩形；只认线段会漏掉绝大部分。"""
     document = make_cover(boxes=boxes)
@@ -78,6 +79,7 @@ def test_locates_cell_drawn_as_rect_or_line(boxes):
     document.close()
 
 
+@needs_font
 def test_rect_table_is_the_regression_case():
     """回归：旧 apply_signature.table_lines 只认 l，矩形线会退回 DEFAULT_CELL。"""
     document = make_cover(boxes="re")
@@ -86,12 +88,9 @@ def test_rect_table_is_the_regression_case():
     document.close()
 
 
+@needs_font
 def test_falls_back_to_default_when_no_vector_table():
-    document = make_cover(boxes="re")
-    page = document[0]
-    # 抹掉所有绘图：模拟表格是图片的封面
-    shape = page.new_shape()
-    shape.draw_rect(pymupdf.Rect(0, 0, 1, 1))
+    # 只有标签，无可用于确定单元格的矢量线条。
     document_plain = pymupdf.open()
     plain = document_plain.new_page(width=595, height=842)
     plain.insert_font(fontname="cjk", fontfile=FONT)
@@ -99,9 +98,9 @@ def test_falls_back_to_default_when_no_vector_table():
     report = stamp(document_plain, CoverMarks(score=91))
     assert report.source == "default"
     document_plain.close()
-    document.close()
 
 
+@needs_font
 def test_override_wins_and_is_reported():
     document = make_cover(boxes="re")
     override = CoverOverride(score_cell=(300, 300, 400, 340))
@@ -124,6 +123,7 @@ def test_score_is_readable_after_stamping():
     document.close()
 
 
+@needs_font
 def test_no_marks_changes_nothing():
     document = make_cover()
     before = page_text(document)
@@ -178,6 +178,7 @@ def test_comment_sits_between_signature_and_college():
     report = stamp(document, CoverMarks(comment=["实验记录：完整"]))
     sig = document[0].search_for("手写签名")[0]
     college = document[0].search_for("郑州大学计算机与人工智能学院")[0]
+    assert report.comment_rect is not None
     assert report.comment_rect.y0 >= sig.y1
     assert report.comment_rect.y1 <= college.y0
     document.close()
@@ -209,12 +210,14 @@ def test_page_count_never_changes(tmp_path):
     document.close()
 
 
+@needs_font
 def test_comment_override_top_is_honoured():
     document = make_cover()
     report = stamp(
         document, CoverMarks(comment=["记录完整"]),
         overrides={"000000001002": CoverOverride(comment_top=200)}, report_id="000000001002",
     )
+    assert report.comment_rect is not None
     assert report.comment_rect.y0 < 210
     document.close()
 
@@ -226,6 +229,7 @@ def test_empty_document_rejected():
     document.close()
 
 
+@needs_font
 def test_document_round_trips_through_bytes():
     """盖完之后能存成字节再读回来，文字与页数都在——产物是真 PDF。"""
     document = make_cover()

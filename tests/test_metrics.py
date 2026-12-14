@@ -230,6 +230,7 @@ def make_book(tmp_path, rows):
     path = tmp_path / "book.xlsx"
     workbook = openpyxl.Workbook()
     sheet = workbook.active
+    assert sheet is not None
     sheet["A1"] = "成绩单"
     sheet["A2"], sheet["B2"], sheet["C2"] = "学号", "姓名", "实验一"
     for index, (sid, name) in enumerate(rows, start=3):

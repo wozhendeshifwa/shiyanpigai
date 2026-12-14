@@ -166,7 +166,9 @@ def test_body_notes_reach_the_pdf(tmp_path):
     pdf = next(out.glob(f"{SID}_*_批改.pdf"))
     document = pymupdf.open(pdf)
     try:
-        text = document[1].get_text().replace("\n", "")
+        text = document[1].get_text()
+        assert isinstance(text, str)
+        text = text.replace("\n", "")
         assert "请补上接口名" in text or any(
             "请补上接口名" in (a.info.get("content") or "") for a in document[1].annots()
         )
@@ -192,7 +194,9 @@ def test_crowded_page_copies_only_unplaced_feedback_to_the_cover(tmp_path):
         assert document.page_count == 3
         page = document[1]
         assert [a.info["content"] for a in page.annots()] == [known, unknown]
-        cover = document[0].get_text().replace("\n", "")
+        cover = document[0].get_text()
+        assert isinstance(cover, str)
+        cover = cover.replace("\n", "")
         assert f"第2页截图位置（80,300,500,340）：{known}" in cover
         assert f"第2页截图位置未提供：{unknown}" in cover
         assert normal not in cover and document[2].search_for(normal)
@@ -278,6 +282,7 @@ def _make_book(path, rows):
 
     workbook = openpyxl.Workbook()
     sheet = workbook.active
+    assert sheet is not None
     sheet["A2"], sheet["B2"] = "学号", "姓名"
     sheet["E2"] = "实验三"
     for index, (sid, score) in enumerate(rows, start=3):

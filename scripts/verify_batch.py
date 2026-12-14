@@ -51,7 +51,7 @@ def main(argv=None):
         import pymupdf  # noqa: F401
         import openpyxl  # noqa: F401
     except ImportError as error:
-        print(f"[FAIL] 缺少依赖：{error}。先执行 pip install pymupdf pypdf openpyxl",
+        print(f"[FAIL] 缺少依赖：{error}。先执行 pip install pymupdf openpyxl",
               file=sys.stderr)
         return 2
 
