@@ -39,8 +39,7 @@ def main(argv=None) -> int:
     parser.add_argument("--signature", type=Path, help="手写签名 PNG")
     parser.add_argument("--target-mean", type=float, default=91.0)
     parser.add_argument("--allow-problems", action="store_true",
-                        help="工作区有问题也继续（会逐条打印）。默认拒绝，因为漏 cover 会被"
-                             "静默替换成模板文案")
+                        help="干跑时收集问题并预览可用记录；有问题时禁止写盘")
     parser.add_argument("--apply", action="store_true", help="真的写盘")
     args = parser.parse_args(argv)
 
@@ -48,13 +47,16 @@ def main(argv=None) -> int:
         workspace = load_workspace(args.workspace, strict=not args.allow_problems)
     except WorkspaceError as error:
         print(f"[FAIL] 工作区不可用：{error}", file=sys.stderr)
-        print("       修草稿，或加 --allow-problems 表示知情继续。", file=sys.stderr)
+        print("       请修正草稿，排查时可用 --allow-problems 干跑。", file=sys.stderr)
         return 2
 
     if workspace.problems:
         print(f"[WARN] 工作区有 {len(workspace.problems)} 处问题（--allow-problems）：")
         for problem in workspace.problems:
             print(f"  - {problem}")
+        if args.apply:
+            print("[FAIL] 请修正工作区问题后再写盘。", file=sys.stderr)
+            return 2
 
     try:
         finals, params = score(workspace.reviews, target=args.target_mean)
@@ -66,15 +68,21 @@ def main(argv=None) -> int:
           f"最终分均值 {params['final_mean']}（目标 {params['target']}，"
           f"偏差 {params['target_delta']:+}）· 撞上限 {params['n_at_ceiling']} 人")
 
+    # 开始写盘前确认所有原件都只有一个来源，避免把反馈写到错误的副本上。
+    try:
+        sources = [_find_source(args.source, entry.filename) for entry in workspace.entries]
+    except (ValueError, FileNotFoundError) as error:
+        print(f"[FAIL] {error}", file=sys.stderr)
+        return 1
+
     if args.apply:
         _guard_output(args.out)
         args.out.mkdir(parents=True, exist_ok=True)
 
     failures = []
     written = 0
-    for entry, final in zip(workspace.entries, finals):
+    for entry, final, source in zip(workspace.entries, finals, sources, strict=True):
         try:
-            source = _find_source(args.source, entry.filename)
             with pymupdf.open(source) as document:
                 _render(document, args, entry, final)
                 if args.apply:
@@ -84,9 +92,11 @@ def main(argv=None) -> int:
         except (StampError, FileNotFoundError) as error:
             failures.append((entry.label, str(error)))
 
-    if args.apply:
+    if args.apply and not failures:
         _write_calibration(args.out / "校准结果.json", workspace, finals)
         print(f"写出 {written} 份批改副本、校准结果.json → {args.out}")
+    elif args.apply:
+        print(f"[FAIL] 批次未完成，已写出 {written} 份副本，未生成校准结果。")
     else:
         print(f"干跑：将写出 {len(workspace)} 份（加 --apply 才落盘）。会失败的 {len(failures)} 份：")
 
@@ -109,7 +119,7 @@ def _render(document: pymupdf.Document, args, entry: Entry, final: int) -> None:
         signature_png=str(args.signature) if args.signature else None,
         comment=tuple(comment) if comment else None,
     )
-    stamp(document, marks, overrides=_overrides(entry), report_id=entry.sid)
+    stamp(document, marks, report_id=entry.sid)
 
 
 def _cover_feedback(note: Note) -> str:
@@ -121,19 +131,19 @@ def _cover_feedback(note: Note) -> str:
 
 
 def _find_source(directories, filename: str) -> Path:
-    """在若干原件目录里找这份 PDF。找不到就把试过的路径说清楚。"""
-    tried = []
+    matches = set()
     for directory in directories:
-        candidate = Path(directory) / filename
-        if candidate.exists():
-            return candidate
-        tried.append(str(candidate))
-    raise FileNotFoundError("找不到原件，试过：" + "、".join(tried))
-
-
-def _overrides(entry: Entry):
-    """个别封面的例外格子。按学号给，不按批次索引——索引换一批就指错人。"""
-    return {}
+        root = Path(directory).resolve()
+        source = (root / filename).resolve()
+        if source.parent != root:
+            raise ValueError(f"原件不在指定提交目录中：{filename}")
+        if source.is_file():
+            matches.add(source)
+    if not matches:
+        raise FileNotFoundError(f"找不到原件：{filename}")
+    if len(matches) > 1:
+        raise ValueError(f"多个提交目录存在同名原件：{filename}")
+    return matches.pop()
 
 
 def _guard_output(out: Path) -> None:

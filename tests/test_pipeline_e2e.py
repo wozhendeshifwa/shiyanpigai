@@ -16,7 +16,7 @@ import pytest
 
 import pymupdf
 
-from scripts.batchio import SIGNATURE_NAME
+from scripts.batchio import SIGNATURE_NAME, read_cover
 from scripts.cover import CJK_FONT_PATH as FONT
 
 needs_font = pytest.mark.skipif(not os.path.exists(FONT), reason="没有中文字体")
@@ -179,7 +179,7 @@ def test_body_notes_reach_the_pdf(tmp_path):
 @needs_font
 def test_crowded_page_copies_only_unplaced_feedback_to_the_cover(tmp_path):
     known = "截图漏了接口名，请补上接口名。"
-    unknown = "只显示最终得分，请补过程截图。"
+    unknown = "只显示最终得分：70，请补过程截图。"
     normal = "请核对协议顺序。"
     notes = [
         [2, [80, 300, 500, 340], known],
@@ -201,6 +201,8 @@ def test_crowded_page_copies_only_unplaced_feedback_to_the_cover(tmp_path):
         assert f"第2页截图位置未提供：{unknown}" in cover
         assert normal not in cover and document[2].search_for(normal)
         assert cover.index(unknown) < cover.index("最终得分：91")
+    facts = read_cover(str(next(out.glob(f"{SID}_*_批改.pdf"))))
+    assert facts.final_score == facts.printed_score == 91
 
 
 @needs_font
@@ -211,6 +213,7 @@ def test_crowded_feedback_too_long_for_cover_fails_without_adding_pages(tmp_path
     assert run(root, originals, out, make_signature(tmp_path / "sig.png")) == 1
     assert "批改意见放不下" in capsys.readouterr().out
     assert not list(out.glob("*_批改.pdf"))
+    assert not (out / "校准结果.json").exists()
     for source in originals.glob("*.pdf"):
         with pymupdf.open(source) as document:
             assert document.page_count == 3
@@ -265,6 +268,32 @@ def test_dry_run_writes_nothing(tmp_path):
     signature = make_signature(tmp_path / "sig.png")
     assert run(workspace_root, originals, out, signature, apply=False) == 0
     assert not out.exists() or not any(out.iterdir())
+
+
+@needs_font
+def test_collecting_problems_never_writes_partial_results(tmp_path):
+    root, originals = make_workspace(tmp_path / "batch", cover_key=False)
+    out = tmp_path / "output"
+    signature = make_signature(tmp_path / "sig.png")
+    assert run(root, originals, out, signature, apply=False, allow_problems=True) == 0
+    assert run(root, originals, out, signature, allow_problems=True) == 2
+    assert not out.exists()
+
+
+@needs_font
+def test_ambiguous_source_stops_before_publishing_any_copy(tmp_path):
+    from scripts.run_batch import main
+
+    root, originals = make_workspace(tmp_path / "batch")
+    duplicate = tmp_path / "second"
+    duplicate.mkdir()
+    source = next(originals.glob(f"{SID2}_*.pdf"))
+    (duplicate / source.name).write_bytes(source.read_bytes())
+    out = tmp_path / "output"
+    code = main(["--workspace", str(root), "--source", str(originals), str(duplicate),
+                 "--out", str(out), "--apply"])
+    assert code != 0
+    assert not out.exists() or not list(out.iterdir())
 
 
 @needs_font
