@@ -59,7 +59,6 @@ def main(argv=None):
               file=sys.stderr)
         return 2
 
-    # batchio 导入时会加载 pymupdf，须先解析帮助参数并检查依赖。
     from scripts.batchio import graded_filenames, read_gradebook, read_submissions
 
     for directory in args.submitted:
@@ -68,7 +67,11 @@ def main(argv=None):
             return 2
 
     submissions = read_submissions(args.submitted, args.graded)
-    gradebook = read_gradebook(args.xlsx)
+    try:
+        gradebook = read_gradebook(args.xlsx, [args.experiment], require_integers=True)
+    except ValueError as error:
+        print(f"[FAIL] {error}", file=sys.stderr)
+        return 1
     findings = audit(
         submissions,
         gradebook,

@@ -283,6 +283,26 @@ def _synthetic_batch(tmp_path):
     return submitted, graded, xlsx
 
 
+def test_cli_does_not_truncate_fractional_scores_when_checking_pdf(tmp_path):
+    import openpyxl
+
+    from scripts.batchio import read_gradebook
+    from scripts.verify_batch import main
+
+    submitted, graded, xlsx = _synthetic_batch(tmp_path)
+    workbook = openpyxl.load_workbook(xlsx)
+    sheet = workbook.active
+    assert sheet is not None
+    sheet["D3"] = 91.9
+    workbook.save(xlsx)
+    workbook.close()
+    assert read_gradebook(str(xlsx)).scores(2)[LABEL] == 91
+    args = ["--submitted", str(submitted), "--graded", str(graded), "--xlsx", str(xlsx),
+            "--experiment", "2"]
+    assert main(args + ["--strict"]) == 1
+    assert main(args) == 1
+
+
 def test_cli_honours_mean_tolerance(tmp_path, capsys):
     from scripts.verify_batch import main
 
@@ -359,7 +379,7 @@ def test_real_batches_have_no_errors(experiment, grading_data):
 
     findings = audit(
         read_submissions(directories, str(graded)),
-        read_gradebook(str(xlsx)),
+        read_gradebook(str(xlsx), [experiment], require_integers=True),
         experiment=experiment,
         graded_filenames=graded_filenames(str(graded)),
     )

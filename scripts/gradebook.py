@@ -38,19 +38,22 @@ def write_scores(
 
     workbook = openpyxl.load_workbook(xlsx_path)
     sheet = workbook.active
+    if sheet is None:
+        workbook.close()
+        raise ValueError("成绩单缺少活动表")
     remaining = dict(scores)
     result = WriteResult()
 
-    for row in sheet.iter_rows(min_row=FIRST_DATA_ROW):
+    for number, row in enumerate(sheet.iter_rows(min_row=FIRST_DATA_ROW), start=FIRST_DATA_ROW):
         cell = row[0]
         sid = str(cell.value).strip() if cell.value is not None else ""
         if not SID_PATTERN.fullmatch(sid):
             continue
         if sid not in remaining:
             continue
-        sheet.cell(row=cell.row, column=column, value=remaining.pop(sid))
+        sheet.cell(row=number, column=column, value=remaining.pop(sid))
         result.updated += 1
-        result.rows[sid] = cell.row
+        result.rows[sid] = number
 
     result.missing = sorted(remaining)
 
@@ -61,9 +64,9 @@ def write_scores(
 
 
 def read_columns(
-    xlsx_path: str, experiments: Iterable[int]
+    xlsx_path: str, experiments: Iterable[int], *, require_integers: bool = False
 ) -> Dict[int, Dict[str, int]]:
-    """一次读取指定实验。学号重复时，各列分别保留最后一个有效分数。"""
+    """读取指定实验并保留最后一个有效分数。对账时拒绝小数，普通读取沿用截断规则。"""
     import openpyxl
 
     workbook = openpyxl.load_workbook(xlsx_path, data_only=True)
@@ -72,7 +75,10 @@ def read_columns(
         if not indices:
             return {}
         scores: Dict[int, Dict[str, int]] = {n: {} for n in indices}
-        for row in workbook.active.iter_rows(min_row=FIRST_DATA_ROW, values_only=True):
+        sheet = workbook.active
+        if sheet is None:
+            raise ValueError("成绩单缺少活动表")
+        for row in sheet.iter_rows(min_row=FIRST_DATA_ROW, values_only=True):
             if not row or row[0] is None:
                 continue
             sid = str(row[0]).strip()
@@ -81,6 +87,8 @@ def read_columns(
             for experiment, index in indices.items():
                 value = row[index] if index < len(row) else None
                 if isinstance(value, (int, float)):
+                    if require_integers and (isinstance(value, bool) or value != int(value)):
+                        raise ValueError(f"实验{experiment}列含非整数成绩，无法对账")
                     scores[experiment][sid] = int(value)
         return scores
     finally:

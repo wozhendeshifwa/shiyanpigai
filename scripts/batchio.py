@@ -132,6 +132,9 @@ def graded_filenames(graded_dir: str) -> List[str]:
     return sorted(os.path.basename(path) for path in glob.glob(os.path.join(graded_dir, "*.pdf")))
 
 
-def read_gradebook(xlsx_path: str, experiments: Iterable[int] = range(1, 7)) -> Gradebook:
+def read_gradebook(
+    xlsx_path: str, experiments: Iterable[int] = range(1, 7), *, require_integers: bool = False,
+) -> Gradebook:
     """读取批次校验所需的实验列。"""
-    return Gradebook(by_experiment=gradebook.read_columns(xlsx_path, experiments))
+    columns = gradebook.read_columns(xlsx_path, experiments, require_integers=require_integers)
+    return Gradebook(by_experiment=columns)
