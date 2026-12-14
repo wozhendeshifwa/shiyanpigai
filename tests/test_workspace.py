@@ -10,8 +10,8 @@ import json
 
 import pytest
 
-from scripts.score import raw_score
-from scripts.workspace import WorkspaceError, load_workspace
+from scripts.score import FLASH_MODEL, PLUS_MODEL, raw_score
+from scripts.workspace import WorkspaceError, load_rounds, load_workspace, validate_round_draft
 
 
 def draft(entry_id=1, questions=(-2, 0, 0, 0, 0), record=0, layout=5, detail=10,
@@ -383,6 +383,114 @@ def test_unreadable_workspace_always_raises(tmp_path):
     (tmp_path / "清点.json").write_text("not json", encoding="utf-8")
     with pytest.raises(WorkspaceError):
         load_workspace(tmp_path)
+
+
+# --- 双轮复核 ---------------------------------------------------------------
+
+def make_rounds(root, *, experiment=3):
+    roster = [roster_entry(i, sid=f"0000000010{i:02d}") for i in (2, 1)]
+    for entry in roster:
+        entry["filename"] = entry["filename"].replace("实验3", f"实验{experiment}")
+    make_workspace(root, roster, {})
+    for model, record in ((FLASH_MODEL, -2), (PLUS_MODEL, 0)):
+        folder = root / "复核草稿" / model
+        folder.mkdir()
+        for number in (1, 2):
+            body = dict(draft(number, record=record), model=model, input_sha256="a" * 64)
+            (folder / f"{number:03d}.json").write_text(json.dumps(body), encoding="utf-8")
+    return root / "复核草稿"
+
+
+def test_rounds_ordered_and_paired_by_roster(tmp_path):
+    make_rounds(tmp_path)
+    flash, plus = load_rounds(tmp_path)
+    assert [e.id for e in flash.entries] == [e.id for e in plus.entries] == [1, 2]
+    assert [e.sid for e in flash.entries] == [e.sid for e in plus.entries]
+    assert [raw_score(w.reviews[0]) for w in (flash, plus)] == [96, 98]
+
+
+@pytest.mark.parametrize("model", [FLASH_MODEL, PLUS_MODEL])
+def test_rounds_require_both_folders_and_every_entry(tmp_path, model):
+    drafts = make_rounds(tmp_path)
+    folder = drafts / model
+    (folder / "001.json").unlink()
+    with pytest.raises(WorkspaceError, match=f"{model}.*001"):
+        load_rounds(tmp_path)
+    folder.rename(tmp_path / "缺失轮次")
+    with pytest.raises(WorkspaceError, match=model):
+        load_rounds(tmp_path)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("model", FLASH_MODEL), ("model", None), ("id", 2),
+    ("raw", 98.0), ("raw", True), ("raw", 99), ("raw", -1), ("raw", 101),
+    ("cover", []), ("cover", ["", "  "]), ("cover", ["最终得分：98"]), ("questions", [0]),
+    ("notes", [[12, None, "超出报告页数"]]), ("input_sha256", None), ("input_sha256", "wrong"),
+])
+def test_rounds_validate_each_model_draft(tmp_path, field, value):
+    folder = make_rounds(tmp_path) / PLUS_MODEL
+    body = dict(draft(), model=PLUS_MODEL, input_sha256="a" * 64)
+    body[field] = value
+    (folder / "001.json").write_text(json.dumps(body), encoding="utf-8")
+    with pytest.raises(WorkspaceError, match=f"{PLUS_MODEL}.*001"):
+        load_rounds(tmp_path)
+    with pytest.raises(WorkspaceError, match=f"{PLUS_MODEL}.*001"):
+        validate_round_draft(body, model=PLUS_MODEL, entry_id=1, pages=11, question_count=5)
+
+
+def test_validate_single_round_before_saving():
+    body = dict(draft(), model=FLASH_MODEL, input_sha256="a" * 64)
+    validate_round_draft(body, model=FLASH_MODEL, entry_id=1, pages=11, question_count=5)
+
+
+@pytest.mark.parametrize("changes", [
+    {"model": "other"}, {"model": None}, {"entry_id": True}, {"entry_id": 2},
+    {"pages": None}, {"pages": 0}, {"question_count": 4}, {"question_count": 5.0},
+    {"draft": []},
+])
+def test_single_round_needs_trusted_matching_context(changes):
+    args = dict(model=FLASH_MODEL, entry_id=1, pages=11, question_count=5)
+    args.update(changes)
+    body = args.pop("draft", dict(draft(), model=args["model"], input_sha256="a" * 64))
+    with pytest.raises(WorkspaceError):
+        validate_round_draft(body, **args)
+
+
+def test_rounds_match_question_counts_for_new_experiment(tmp_path):
+    folder = make_rounds(tmp_path, experiment=4) / FLASH_MODEL
+    body = dict(draft(questions=(0, 0)), model=FLASH_MODEL, input_sha256="a" * 64)
+    (folder / "001.json").write_text(json.dumps(body), encoding="utf-8")
+    with pytest.raises(WorkspaceError, match="001.*题数"):
+        load_rounds(tmp_path)
+
+
+def test_rounds_must_match_on_materials(tmp_path):
+    path = make_rounds(tmp_path) / PLUS_MODEL / "001.json"
+    body = json.loads(path.read_text(encoding="utf-8"))
+    body["input_sha256"] = "b" * 64
+    path.write_text(json.dumps(body), encoding="utf-8")
+    with pytest.raises(WorkspaceError, match="两轮复核材料不一致"):
+        load_rounds(tmp_path)
+
+
+@pytest.mark.parametrize("extra", [
+    "001.json", "第三轮/001.json", f"{FLASH_MODEL}/001 (2).json",
+    f"{PLUS_MODEL}/００１.json", f"{FLASH_MODEL}/003.json",
+])
+def test_rounds_reject_extra_or_ambiguous_drafts(tmp_path, extra):
+    path = make_rounds(tmp_path) / extra
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(dict(draft(), model=FLASH_MODEL)), encoding="utf-8")
+    with pytest.raises(WorkspaceError):
+        load_rounds(tmp_path)
+
+
+def test_duplicate_model_field_cannot_hide_a_wrong_round(tmp_path):
+    path = make_rounds(tmp_path) / PLUS_MODEL / "001.json"
+    content = path.read_text(encoding="utf-8")
+    path.write_text('{"model": "other", ' + content[1:], encoding="utf-8")
+    with pytest.raises(WorkspaceError, match="001.json.*重复"):
+        load_rounds(tmp_path)
 
 
 # --- 真实批次回归 -----------------------------------------------------------

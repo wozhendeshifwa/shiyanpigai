@@ -7,10 +7,10 @@
 
 检查：
   1. 每份提交都有对应的「_批改.pdf」副本，且文件名里的实验号与本次一致；
-  2. 批改副本首页含「批改意见」「最终得分」与教师签名，分数在 [70, 95]；
+  2. 批改副本首页含「批改意见」「最终得分」与教师签名，分数在 [0, 100]；
   3. 封面「分数」格的红字与批改意见里的「最终得分」一致；
   4. 成绩单对应实验列里，每个已交学生都有分，且与 PDF 上的分数一致；
-  5. 本批提交者的平均分在目标值 ±容差内。
+  5. 逐份复算双轮结果，与提交、PDF 和成绩单对账。仅历史批次检查校准范围和均值。
 
 任一检查失败以非零码退出；`--strict` 下警告也算失败。
 
@@ -19,7 +19,7 @@
       --submitted <提交目录> [更多提交目录 ...] \
       --graded <批改目录> \
       --xlsx <成绩单路径> \
-      --experiment 1 --target-mean 91
+      --experiment 4 --strict
 """
 import argparse
 import glob
@@ -42,12 +42,16 @@ def main(argv=None):
     parser.add_argument("--xlsx", required=True, help="成绩单 xlsx")
     parser.add_argument("--experiment", type=int, default=1, choices=range(1, 7),
                         help="第几个实验（1-6）")
-    parser.add_argument("--target-mean", type=float, default=DEFAULT_TARGET, help="目标平均分")
-    parser.add_argument("--tolerance", type=float, default=TARGET_TOLERANCE, help="平均分允许偏差")
+    parser.add_argument("--legacy-calibration", action="store_true", help="校验历史校准批次")
+    parser.add_argument("--target-mean", type=float, help="仅历史批次：目标平均分")
+    parser.add_argument("--tolerance", type=float, help="仅历史批次：平均分允许偏差")
     parser.add_argument("--strict", action="store_true", help="警告也算失败")
     args = parser.parse_args(argv)
+    legacy = args.legacy_calibration or args.target_mean is not None or args.tolerance is not None
+    target = DEFAULT_TARGET if args.target_mean is None else args.target_mean
+    tolerance = TARGET_TOLERANCE if args.tolerance is None else args.tolerance
     try:
-        validate_mean_bounds(args.target_mean, args.tolerance)
+        validate_mean_bounds(target, tolerance)
     except ValueError as error:
         parser.error(str(error))
 
@@ -59,25 +63,32 @@ def main(argv=None):
               file=sys.stderr)
         return 2
 
-    from scripts.batchio import graded_filenames, read_gradebook, read_submissions
+    from scripts.batchio import (
+        ROUND_RESULTS, graded_filenames, read_gradebook, read_round_results, read_submissions,
+    )
 
     for directory in args.submitted:
         if not glob.glob(os.path.join(directory, "*.pdf")):
             print(f"[FAIL] 提交目录里没有 PDF：{directory}", file=sys.stderr)
             return 2
 
-    submissions = read_submissions(args.submitted, args.graded)
+    if legacy and os.path.lexists(os.path.join(args.graded, ROUND_RESULTS)):
+        print(f"[FAIL] 已有 {ROUND_RESULTS}，请移除历史校准参数", file=sys.stderr)
+        return 2
     try:
+        round_results = None if legacy else read_round_results(args.graded)
+        submissions = read_submissions(args.submitted, args.graded)
         gradebook = read_gradebook(args.xlsx, [args.experiment], require_integers=True)
-    except ValueError as error:
+    except (OSError, ValueError) as error:
         print(f"[FAIL] {error}", file=sys.stderr)
         return 1
     findings = audit(
         submissions,
         gradebook,
         experiment=args.experiment,
-        target=args.target_mean,
-        tolerance=args.tolerance,
+        target=target,
+        tolerance=tolerance,
+        round_results=round_results,
         graded_filenames=graded_filenames(args.graded),
     )
 

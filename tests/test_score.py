@@ -12,7 +12,23 @@ import statistics
 import pytest
 
 from scripts.adapters import from_lab2, from_lab3, to_lab3_points
-from scripts.score import CEILING, FLOOR, Review, ReviewError, raw_score, score
+from scripts.score import CEILING, FLOOR, Review, ReviewError, combine_scores, raw_score, score
+
+
+@pytest.mark.parametrize(("flash", "plus", "expected"), [
+    (88, 93, 91), (93, 88, 91), (88, 89, 89), (95, 91, 93),
+    (99, 93, 93), (87, 93, 93), (100, 100, 100), (64, 62, 63), (0, 0, 0),
+])
+def test_combine_two_independent_scores(flash, plus, expected):
+    assert combine_scores(flash, plus) == expected
+
+
+@pytest.mark.parametrize("bad", [None, True, -1, 101, "88", 88.0])
+def test_no_fallback_if_one_score_is_invalid(bad):
+    with pytest.raises(ReviewError):
+        combine_scores(bad, 93)
+    with pytest.raises(ReviewError):
+        combine_scores(93, bad)
 
 
 def review(report_id="001", record_level="full", questions=("ok",), layout="tidy",

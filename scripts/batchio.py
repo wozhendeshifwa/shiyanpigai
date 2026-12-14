@@ -7,8 +7,10 @@ PDF 读取集中在这里，`audit.py` 因此保持纯函数。红墨判定带�
 from __future__ import annotations
 
 import glob
+import json
 import os
 import re
+from pathlib import Path
 from typing import Iterable, List, Optional, Sequence
 
 from . import gradebook
@@ -21,9 +23,29 @@ FIRST_DATA_ROW = gradebook.FIRST_DATA_ROW
 # 文件名里的实验号：「学号_姓名_实验N报告.pdf」，分隔符有 _ 和 - 两种
 # 同时支持下划线和短横线。
 NAME_PATTERN = re.compile(r"^(\d{12})[_-](.+?)[_-]实验\s*(\d+)")
-SCORE_PATTERN = re.compile(r"最终得分\s*[：:]\s*(\d+)")
+SCORE_PATTERN = re.compile(r"最终得分\s*[：:]\s*(\d+)(?!\d|[.．]\d)")
 SIGNATURE_NAME = "徐海燕"
 COMMENT_HEADER = "批改意见"
+ROUND_RESULTS = "双轮结果.json"
+
+
+def unique_fields(pairs):
+    """避免同一 JSON 对象的后一个值悄悄覆盖前一个值。"""
+    row = dict(pairs)
+    if len(row) != len(pairs):
+        raise ValueError("JSON 中字段重复")
+    return row
+
+
+def read_round_results(graded_dir: str) -> list[object]:
+    path = Path(graded_dir) / ROUND_RESULTS
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_fields)
+    except (OSError, ValueError, RecursionError) as error:
+        raise ValueError(f"{ROUND_RESULTS} 缺失或内容无效，请检查文件和重复字段") from error
+    if not isinstance(rows, list) or not rows:
+        raise ValueError(f"{ROUND_RESULTS} 应为非空数组")
+    return rows
 
 
 def _is_red_ink(color: int) -> bool:

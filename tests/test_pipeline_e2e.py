@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""端到端：从一份合成工作区跑到批改产物，再让 `audit()` 把它验回来。
+"""端到端：将两轮合成草稿写成批改副本和结果清单，再用 verify_batch 严格对账。
 
 其他测试各自验证一个模块；这里验证**它们拼起来对不对**。上一轮就是在这个位置
 漏掉了两处真实缺陷（`stamp()` 不写「最终得分」、`run_batch()` 丢掉正文批注），
@@ -15,6 +15,7 @@ import os
 import pytest
 
 import pymupdf
+from PIL import Image
 
 from scripts.batchio import SIGNATURE_NAME, read_cover
 from scripts.cover import CJK_FONT_PATH as FONT
@@ -23,6 +24,8 @@ needs_font = pytest.mark.skipif(not os.path.exists(FONT), reason="没有中文�
 
 SID = "000000001001"
 SID2 = "000000001002"
+FLASH = "qwen3.6-flash"
+PLUS = "qwen3.7-plus"
 
 
 def make_cover_pdf(path, *, layout="A", pages=3, with_signature_anchor=True, crowded=False):
@@ -62,54 +65,64 @@ def make_cover_pdf(path, *, layout="A", pages=3, with_signature_anchor=True, cro
 
 
 def make_signature(path):
-    from PIL import Image
-
     Image.new("RGBA", (200, 80), (0, 0, 0, 0)).save(path)
     return str(path)
 
 
-def make_workspace(root, *, layout="A", with_notes=True, cover_key=True, crowded_notes=None):
-    """造一个最小的批次工作区 + 原件目录。"""
+def make_workspace(root, *, layout="A", cover_key=True, crowded_notes=None, second_plus=100):
+    """两份报告。第一份差五分且均值为半分，第二份可选满分或 Plus 明显偏低。"""
+    from scripts.review_packet import input_digest
+
     root.mkdir(parents=True, exist_ok=True)
+    (root / "评分说明.md").write_text("请按五道合成题的要求核实实验记录。", encoding="utf-8")
     originals = root / "原件"
     originals.mkdir()
     drafts = root / "复核草稿"
-    drafts.mkdir()
+    for model in (FLASH, PLUS):
+        (drafts / model).mkdir(parents=True)
 
     roster = []
     for index, sid in enumerate((SID, SID2), start=1):
         filename = f"{sid}_样本{index}_实验3报告.pdf"
-        make_cover_pdf(originals / filename, layout=layout, crowded=crowded_notes is not None)
+        source = make_cover_pdf(originals / filename, layout=layout, crowded=crowded_notes is not None)
+        packet = root / "脱敏材料" / f"{index:03d}"
+        packet.mkdir(parents=True)
+        for page in (2, 3):
+            Image.new("RGB", (32, 48), (index, page, 255)).save(packet / f"{page:03d}.png")
+        digest = input_digest(root, index, 5, source, 3)
         roster.append({
             "id": index, "cls": 5, "sid": sid, "filename": filename,
             "pages": 3, "images": 0, "flags": [],
         })
-        body = {
-            "id": index,
-            "questions": [-2, 0, 0, 0, 0],
-            "record": 0,
-            "layout": 5,
-            "detail": 10,
-            "raw": 85 + 0 + (-2) + 5 + 10,
-            "notes": [[2, None, "第2页：请补上接口名和 IP 地址。"]] if with_notes else [],
-        }
-        if crowded_notes is not None:
-            body["notes"] = crowded_notes
-        if cover_key:
-            body["cover"] = ["实验记录完整，过程可核实。", "第1题偏简。"]
-        (drafts / f"{index:03d}.json").write_text(json.dumps(body), encoding="utf-8")
+        scores = {FLASH: 88, PLUS: 93} if index == 1 else {FLASH: 100, PLUS: second_plus}
+        for model, raw in scores.items():
+            q1, tidy, detail = {88: (-2, 5, 0), 93: (-2, 0, 10), 100: (0, 5, 10)}[raw]
+            body = {
+                "id": index, "model": model, "raw": raw,
+                "input_sha256": digest,
+                "questions": [q1, 0, 0, 0, 0],
+                "record": 0, "layout": tidy, "detail": detail,
+                "notes": [[2, None, "第一轮批注。"]],
+                "cover": ["第一轮意见。"],
+            }
+            if model == PLUS:
+                body["notes"] = (crowded_notes if crowded_notes is not None else
+                                 [[2, None, "第2页：请补上接口名和 IP 地址。"]])
+                if cover_key:
+                    body["cover"] = ["实验记录完整，过程可核实。"]
+                else:
+                    del body["cover"]
+            (drafts / model / f"{index:03d}.json").write_text(json.dumps(body), encoding="utf-8")
 
     (root / "清点.json").write_text(json.dumps(roster), encoding="utf-8")
     return root, originals
 
 
-def run(workspace, originals, out, signature, *, apply=True, allow_problems=False):
+def run(workspace, originals, out, signature, *, apply=True):
     from scripts.run_batch import main
 
     argv = ["--workspace", str(workspace), "--source", str(originals),
             "--out", str(out), "--signature", str(signature)]
-    if allow_problems:
-        argv.append("--allow-problems")
     if apply:
         argv.append("--apply")
     return main(argv)
@@ -118,41 +131,54 @@ def run(workspace, originals, out, signature, *, apply=True, allow_problems=Fals
 # --- 整条链路 ---------------------------------------------------------------
 
 @needs_font
-def test_full_pipeline_produces_auditable_output(tmp_path):
-    """造 → 跑 → 用 audit() 验回来。这是唯一能抓住"拼起来不对"的测试。"""
-    from scripts.audit import ERROR, audit
-    from scripts.batchio import graded_filenames, read_gradebook, read_submissions
+@pytest.mark.parametrize("second_plus", [100, 88])
+def test_full_pipeline_produces_auditable_output(tmp_path, second_plus):
+    """逐份合分，既不追均值也不压低满分。大分差时即便 Plus 更低也采用它。"""
+    from scripts.verify_batch import main as verify
 
-    workspace_root, originals = make_workspace(tmp_path / "batch")
+    workspace_root, originals = make_workspace(tmp_path / "batch", second_plus=second_plus)
     out = tmp_path / "产物"
     signature = make_signature(tmp_path / "sig.png")
 
     assert run(workspace_root, originals, out, signature) == 0
     assert len(list(out.glob("*_批改.pdf"))) == 2
 
-    book = tmp_path / "book.xlsx"
-    _make_book(book, [(SID, 91), (SID2, 91)])
+    assert not (out / "校准结果.json").exists()
+    manifest = out / "双轮结果.json"
+    payload = json.loads(manifest.read_text(encoding="utf-8"))
+    assert payload == [
+        {"sid": SID, FLASH: 88, PLUS: 93, "score": 91},
+        {"sid": SID2, FLASH: 100, PLUS: second_plus, "score": second_plus},
+    ]
+    assert all(type(row["score"]) is int for row in payload)
+    scores = [(SID, 91), (SID2, second_plus)]
+    for sid, expected in scores:
+        cover = read_cover(str(next(out.glob(f"{sid}_*_批改.pdf"))))
+        assert cover.final_score == cover.printed_score == expected
 
-    findings = audit(
-        read_submissions([str(originals)], str(out)),
-        read_gradebook(str(book)),
-        experiment=3,
-        graded_filenames=graded_filenames(str(out)),
-    )
-    errors = [f for f in findings if f.severity == ERROR]
-    assert errors == [], [str(e) for e in errors]
+    book = _make_book(tmp_path / "book.xlsx", scores)
+    args = ["--submitted", str(originals), "--graded", str(out),
+            "--xlsx", str(book), "--experiment", "3", "--strict"]
+    assert verify(args) == 0
+
+    # 保持 PDF、成绩单和清单最终分一致，单独改动第一轮，验证校验器确实复算两轮。
+    payload[0][FLASH] = 85
+    manifest.write_text(json.dumps(payload), encoding="utf-8")
+    assert verify(args) == 1
 
 
 @needs_font
-def test_full_pipeline_writes_calibration_manifest(tmp_path):
+def test_strict_verification_rejects_a_mismatched_gradebook(tmp_path):
+    from scripts.verify_batch import main as verify
+
     workspace_root, originals = make_workspace(tmp_path / "batch")
     out = tmp_path / "产物"
     signature = make_signature(tmp_path / "sig.png")
     assert run(workspace_root, originals, out, signature) == 0
 
-    payload = json.loads((out / "校准结果.json").read_text(encoding="utf-8"))
-    assert {row["sid"] for row in payload} == {SID, SID2}
-    assert all(isinstance(row["score"], int) for row in payload)
+    book = _make_book(tmp_path / "book.xlsx", [(SID, 90), (SID2, 100)])
+    assert verify(["--submitted", str(originals), "--graded", str(out),
+                   "--xlsx", str(book), "--experiment", "3", "--strict"]) == 1
 
 
 @needs_font
@@ -166,12 +192,12 @@ def test_body_notes_reach_the_pdf(tmp_path):
     pdf = next(out.glob(f"{SID}_*_批改.pdf"))
     document = pymupdf.open(pdf)
     try:
-        text = document[1].get_text()
+        page = document[1]
+        text = page.get_text()
         assert isinstance(text, str)
-        text = text.replace("\n", "")
-        assert "请补上接口名" in text or any(
-            "请补上接口名" in (a.info.get("content") or "") for a in document[1].annots()
-        )
+        feedback = text.replace("\n", "") + "".join(a.info.get("content") or "" for a in page.annots())
+        assert "请补上接口名" in feedback
+        assert "第一轮批注" not in feedback
     finally:
         document.close()
 
@@ -213,7 +239,7 @@ def test_crowded_feedback_too_long_for_cover_fails_without_adding_pages(tmp_path
     assert run(root, originals, out, make_signature(tmp_path / "sig.png")) == 1
     assert "批改意见放不下" in capsys.readouterr().out
     assert not list(out.glob("*_批改.pdf"))
-    assert not (out / "校准结果.json").exists()
+    assert not (out / "双轮结果.json").exists()
     for source in originals.glob("*.pdf"):
         with pymupdf.open(source) as document:
             assert document.page_count == 3
@@ -231,9 +257,11 @@ def test_cover_comment_carries_the_score(tmp_path):
     pdf = next(out.glob(f"{SID}_*_批改.pdf"))
     document = pymupdf.open(pdf)
     try:
-        cover = document[0].get_text()
+        cover = document[0].get_text().replace("\n", "")
         assert "批改意见" in cover
-        assert "最终得分" in cover
+        assert "实验记录完整" in cover and "第一轮意见" not in cover
+        assert "88分和93分" in cover
+        assert "最终得分：91" in cover
         assert SIGNATURE_NAME in cover
     finally:
         document.close()
@@ -271,12 +299,33 @@ def test_dry_run_writes_nothing(tmp_path):
 
 
 @needs_font
-def test_collecting_problems_never_writes_partial_results(tmp_path):
-    root, originals = make_workspace(tmp_path / "batch", cover_key=False)
+@pytest.mark.parametrize("changed", ["instructions", "image", "source"])
+def test_input_change_after_both_reviews_blocks_publication(tmp_path, changed):
+    """第二份同名同页数原件或复核材料变化，第一份也不得提前写出。"""
+    root, originals = make_workspace(tmp_path / "batch")
+    if changed == "instructions":
+        (root / "评分说明.md").write_text("更新要求，逐题核对协议字段。", encoding="utf-8")
+    elif changed == "image":
+        Image.new("RGB", (32, 48), "red").save(root / "脱敏材料" / "002" / "003.png")
+    else:
+        make_cover_pdf(next(originals.glob(f"{SID2}_*.pdf")), layout="B")
+
     out = tmp_path / "output"
     signature = make_signature(tmp_path / "sig.png")
-    assert run(root, originals, out, signature, apply=False, allow_problems=True) == 0
-    assert run(root, originals, out, signature, allow_problems=True) == 2
+    assert run(root, originals, out, signature, apply=False) != 0
+    assert run(root, originals, out, signature) != 0
+    assert not out.exists() or not any(out.iterdir())
+
+
+@needs_font
+@pytest.mark.parametrize("missing", [FLASH, PLUS])
+def test_missing_round_draft_blocks_dry_run_and_apply(tmp_path, missing):
+    root, originals = make_workspace(tmp_path / "batch")
+    (root / "复核草稿" / missing / "002.json").unlink()
+    out = tmp_path / "output"
+    signature = make_signature(tmp_path / "sig.png")
+    assert run(root, originals, out, signature, apply=False) == 2
+    assert run(root, originals, out, signature) == 2
     assert not out.exists()
 
 
@@ -302,6 +351,7 @@ def test_missing_cover_key_stops_the_run(tmp_path):
     workspace_root, originals = make_workspace(tmp_path / "batch", cover_key=False)
     out = tmp_path / "产物"
     signature = make_signature(tmp_path / "sig.png")
+    assert run(workspace_root, originals, out, signature, apply=False) == 2
     assert run(workspace_root, originals, out, signature) == 2
     assert not out.exists() or not any(out.iterdir())
 

@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-"""批次工作区：把 `清点.json` 与 `复核草稿/*.json` 读成可信的值。
+"""批次工作区：按同一份清点校验两个模型各自的复核草稿。
 
 工作区用清点记录提交，用逐份草稿记录批改结论。即使在优化模式下也校验字段。
 
-本模块把这个契约变成显式校验。产出是 `scripts.score.Review`，可直接喂给
-``score()``，另外带上封面批改意见和正文批注，供 `scripts.cover` 使用。
+``load_rounds()`` 只接受完整双轮，按 Flash、Plus 顺序返回两个工作区。
+两轮同一位置对应同一份报告。历史单轮草稿仍用 ``load_workspace()``。
 
-strict 语义
+历史批次的 strict 语义
 -----------
 默认 ``strict=True``：任何问题都抛 :class:`WorkspaceError`，消息列出全部问题。
 使用 ``strict=False`` 检查历史批次时，问题记录在 Workspace.problems。
@@ -23,13 +23,15 @@ from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from .adapters import from_lab3_draft
-from .batchio import NAME_PATTERN
+from .batchio import COMMENT_HEADER, NAME_PATTERN, SCORE_PATTERN, unique_fields
 from .gradebook import SID_PATTERN
-from .score import Review, ReviewError, raw_score
+from .score import FLASH_MODEL, PLUS_MODEL, Review, ReviewError, raw_score
 
 ROSTER_NAME = "清点.json"
 DRAFT_DIR = "复核草稿"
 DRAFT_PATTERN = re.compile(r"^(\d{3})\.json$")
+Roster = Dict[int, Optional[Dict[str, Any]]]
+KNOWN_QUESTIONS = {1: 4, 2: 4, 3: 5}
 
 
 class WorkspaceError(ValueError):
@@ -56,6 +58,7 @@ class Entry:
     pages: int
     comment_lines: Tuple[str, ...]
     notes: Tuple[Note, ...]
+    input_digest: Optional[str] = None
 
     @property
     def label(self) -> str:
@@ -73,8 +76,53 @@ class Workspace:
         return len(self.entries)
 
 
+def review_target(root: Path, number: int, question_count: int) -> tuple[int, int, str]:
+    """返回供本机核对的实验号、页数和原件名。"""
+    problems: List[str] = []
+    roster, experiment = _read_roster(root, problems)
+    record = roster.get(number)
+    if problems or record is None or experiment is None:
+        raise WorkspaceError("请检查清点和报告编号")
+    if question_count < 1 or question_count != KNOWN_QUESTIONS.get(experiment, question_count):
+        raise WorkspaceError("题数与实验不符")
+    return experiment, record["pages"], record["filename"]
+
+
+def load_rounds(root: Path | str) -> tuple[Workspace, Workspace]:
+    """读取两轮独立草稿，拒绝缺轮、混入额外草稿或同份报告的两轮题数不符。"""
+    root = Path(root)
+    problems: List[str] = []
+    roster, experiment = _read_roster(root, problems)
+    try:
+        folders = {p.name for p in (root / DRAFT_DIR).iterdir()
+                   if p.is_dir() or p.suffix.lower() == ".json"}
+    except OSError:
+        raise WorkspaceError(f"无法读取 {DRAFT_DIR} 目录") from None
+    if folders != {FLASH_MODEL, PLUS_MODEL}:
+        problems.append(f"{DRAFT_DIR} 应仅有 {FLASH_MODEL} 和 {PLUS_MODEL} 两轮目录，不能混入旧草稿")
+    if problems:
+        raise WorkspaceError("；".join(problems))
+
+    def read_round(model: str) -> Workspace:
+        try:
+            return _load_drafts(root, roster, experiment, [], strict=True, model=model)
+        except WorkspaceError as error:
+            raise WorkspaceError(f"{model}：{error}") from None
+
+    flash = read_round(FLASH_MODEL)
+    plus = read_round(PLUS_MODEL)
+    for first_entry, second_entry in zip(flash.entries, plus.entries, strict=True):
+        if first_entry.input_digest != second_entry.input_digest:
+            raise WorkspaceError(f"{first_entry.id:03d} 两轮复核材料不一致")
+    # 两轮均按同一份清点的编号升序载入，实验四至六尚无固定题数。
+    for first, second in zip(flash.reviews, plus.reviews, strict=True):
+        if len(first.questions) != len(second.questions):
+            raise WorkspaceError(f"{first.report_id} 两轮题数不一致")
+    return flash, plus
+
+
 def load_workspace(root: Path | str, *, strict: bool = True) -> Workspace:
-    """读一个批次工作区。
+    """读一个历史单轮批次工作区。
 
     :param root: 含 ``清点.json`` 与 ``复核草稿/`` 的目录。
     :param strict: True 时有问题就抛；False 只收集到 ``problems``。
@@ -82,11 +130,38 @@ def load_workspace(root: Path | str, *, strict: bool = True) -> Workspace:
     """
     root = Path(root)
     problems: List[str] = []
+    roster, experiment = _read_roster(root, problems)
+    return _load_drafts(root, roster, experiment, problems, strict=strict)
+
+
+def validate_round_draft(
+    draft: dict, *, model: str, entry_id: int, pages: int, question_count: int,
+) -> None:
+    """在单轮草稿落盘前，按本次指定的模型和这份报告的实际信息校验。"""
+    if model not in (FLASH_MODEL, PLUS_MODEL):
+        raise WorkspaceError("model 不是指定的两轮模型")
+    if type(entry_id) is not int or not 0 <= entry_id <= 999:
+        raise WorkspaceError("entry_id 应能对应三位草稿编号")
+    if type(pages) is not int or pages <= 0:
+        raise WorkspaceError("pages 应为正整数")
+    if type(question_count) is not int or question_count <= 0:
+        raise WorkspaceError("question_count 应为正整数")
+    if not isinstance(draft, dict):
+        raise WorkspaceError("草稿应为 JSON 对象")
+    problems: List[str] = []
+    _parse_draft(draft, f"{entry_id:03d}", entry_id, pages, question_count, problems, model=model)
+    if problems:
+        raise WorkspaceError(f"{model}：" + "；".join(problems))
+
+
+def _load_drafts(
+    root: Path, roster: Roster, experiment: Optional[int], problems: List[str],
+    *, strict: bool, model: Optional[str] = None,
+) -> Workspace:
     entries: List[Entry] = []
     reviews: List[Review] = []
-    roster, experiment = _read_roster(root, problems)
-    expected_count = {1: 4, 2: 4, 3: 5}.get(experiment) if experiment is not None else None
-    drafts, on_disk = _read_drafts(root, problems)
+    expected_count = KNOWN_QUESTIONS.get(experiment) if experiment is not None else None
+    drafts, on_disk = _read_drafts(root, problems, model=model)
 
     for missing in sorted(roster.keys() - on_disk):
         problems.append(f"{missing:03d} 清点里有，但 {DRAFT_DIR} 里没有草稿")
@@ -97,13 +172,10 @@ def load_workspace(root: Path | str, *, strict: bool = True) -> Workspace:
         record = roster[number]
         draft = drafts[number]
         label = f"{number:03d}" if record is None else f"{number:03d}（{record['sid']}）"
-        review = _parse_review(draft, label, number, problems)
-        if review is not None and expected_count is not None and len(review.questions) != expected_count:
-            problems.append(f"{label} 实验{experiment}的题数应为 {expected_count}，漏答也应逐题记录")
-            review = None
-        lines = _cover_lines(draft, label, problems)
         pages = record["pages"] if record is not None else None
-        notes = _notes(draft.get("notes"), pages, label, problems)
+        review, lines, notes = _parse_draft(
+            draft, label, number, pages, expected_count, problems, model=model,
+        )
         if record is None or review is None:
             continue
         entries.append(Entry(
@@ -114,6 +186,7 @@ def load_workspace(root: Path | str, *, strict: bool = True) -> Workspace:
             pages=record["pages"],
             comment_lines=lines,
             notes=notes,
+            input_digest=draft.get("input_sha256") if model else None,
         ))
         reviews.append(review)
 
@@ -129,21 +202,21 @@ def load_workspace(root: Path | str, *, strict: bool = True) -> Workspace:
 
 def _read_json(path: Path) -> Any:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
     except OSError:
         raise WorkspaceError(f"无法读取 {path.name}") from None
     except (ValueError, RecursionError):
-        raise WorkspaceError(f"{path.name} 不是可读取的 UTF-8 JSON") from None
+        raise WorkspaceError(f"{path.name} 不是可读取的 UTF-8 JSON 或存在字段重复") from None
 
 
 def _read_roster(
     root: Path, problems: List[str],
-) -> Tuple[Dict[int, Optional[Dict[str, Any]]], Optional[int]]:
+) -> Tuple[Roster, Optional[int]]:
     data = _read_json(root / ROSTER_NAME)
     if not isinstance(data, list) or not data:
         raise WorkspaceError(f"{ROSTER_NAME} 应是非空数组")
     # 有编号但清点信息无效时，仍检查对应的草稿，避免误报为多余草稿。
-    roster: Dict[int, Optional[Dict[str, Any]]] = {}
+    roster: Roster = {}
     seen_sids: Dict[str, int] = {}
     experiments: set[int] = set()
     for index, entry in enumerate(data):
@@ -188,24 +261,29 @@ def _read_roster(
                 seen_sids[sid] = number
         roster[number] = entry if len(problems) == before else None
     if len(experiments) > 1:
-        problems.append("清点混合了不同实验，不能在同一批次校准")
+        problems.append("清点混合了不同实验，不能在同一批次评分")
         for number in roster:
             roster[number] = None
     return roster, next(iter(experiments)) if len(experiments) == 1 else None
 
 
 def _read_drafts(
-    root: Path, problems: List[str]
+    root: Path, problems: List[str], *, model: Optional[str]
 ) -> Tuple[Dict[int, Dict[str, Any]], set[int]]:
+    directory = root / DRAFT_DIR
+    if model is not None:
+        directory /= model
     try:
-        paths = sorted((root / DRAFT_DIR).iterdir())
+        paths = sorted(directory.iterdir())
     except OSError:
         raise WorkspaceError(f"无法读取 {DRAFT_DIR} 目录") from None
     drafts: Dict[int, Dict[str, Any]] = {}
     on_disk = set()
     for path in paths:
         match = DRAFT_PATTERN.fullmatch(path.name)
-        if not match:
+        if not match or (model is not None and not path.name.isascii()):
+            if model is not None and (path.is_dir() or path.suffix.lower() == ".json"):
+                problems.append(f"{path.name} 应为三位编号的 NNN.json 草稿")
             continue
         number = int(match.group(1))
         on_disk.add(number)
@@ -224,6 +302,31 @@ def _read_drafts(
 
 
 # --- 校验 -------------------------------------------------------------------
+
+def _parse_draft(
+    draft: Mapping[str, Any], label: str, number: int, pages: Optional[int],
+    expected_count: Optional[int], problems: List[str], *, model: Optional[str],
+) -> tuple[Optional[Review], Tuple[str, ...], Tuple[Note, ...]]:
+    review = _parse_review(draft, label, number, problems)
+    if review is not None and expected_count is not None and len(review.questions) != expected_count:
+        problems.append(f"{label} 题数应为 {expected_count}，漏答也应逐题记录")
+        review = None
+    lines = _cover_lines(draft, label, problems)
+    notes = _notes(draft.get("notes"), pages, label, problems)
+    if model is not None:
+        if draft.get("model") != model:
+            problems.append(f"{label} model 与指定轮次不符")
+        digest = draft.get("input_sha256")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            problems.append(f"{label} 复核材料摘要无效")
+        raw = draft.get("raw")
+        if type(raw) is not int or not 0 <= raw <= 100:
+            problems.append(f"{label} raw 应为 0 至 100 的整数")
+        if not any(line and line != COMMENT_HEADER and not SCORE_PATTERN.fullmatch(line)
+                   for line in map(str.strip, lines)):
+            problems.append(f"{label} cover 应有至少一行批改意见")
+    return review, lines, notes
+
 
 def _parse_review(
     draft: Mapping[str, Any], label: str, entry_id: int, problems: List[str]

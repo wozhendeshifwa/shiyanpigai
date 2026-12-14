@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""实验报告评分：rubric 求原始分，再整批校准到目标均值。
+"""新批次分别按细则求两轮原始分，逐份合并。旧批次的 score() 只用于历史复算。
 
 评分细则见 docs/grading/lab-reports.md。各格式的批改草稿由 scripts.adapters 转成 Review。
 
-不变量
-------
+历史校准的约定
+--------------
 1. ``len(scores) == len(reviews)``，顺序即输入顺序。
 2. 每个分数是 ``[70, 95]`` 内的整数。
 3. 均值尽量贴住目标，与目标相差不超过 0.5（``docs/grading/lab-reports.md`` 的
@@ -28,6 +28,9 @@ from typing import List, Sequence, Tuple, TypedDict
 # --- 评分细则（docs/grading/lab-reports.md「评分细则」「执行口径」）-----------
 
 BASE = 85                                        # 完整合格的基准分
+FLASH_MODEL = "qwen3.6-flash"
+PLUS_MODEL = "qwen3.7-plus"
+MAX_AVERAGE_GAP = 5
 RECORD_DEDUCTION = {"full": 0, "brief": 2, "template": 6, "empty": 10}
 QUESTION_DEDUCTION = {"ok": 0, "minor": 2, "wrong": 4, "missing": 5}
 LAYOUT_BONUS = 5                                 # 排版整齐
@@ -58,6 +61,16 @@ class Review:
 
 class ReviewError(ValueError):
     """一批草稿里有不合法的项；消息里列出全部问题。"""
+
+
+def combine_scores(flash: int, plus: int) -> int:
+    """合并同一份报告的两个百分制原始分。差五分仍取均值，半分向上取整。"""
+    for model, value in ((FLASH_MODEL, flash), (PLUS_MODEL, plus)):
+        if type(value) is not int or not 0 <= value <= 100:
+            raise ReviewError(f"{model} 的分数必须是 0 至 100 的整数")
+    if abs(flash - plus) > MAX_AVERAGE_GAP:
+        return plus
+    return (flash + plus + 1) // 2
 
 
 def _validate(reviews: Sequence[Review]) -> None:
@@ -153,7 +166,7 @@ class ScoreSummary(TypedDict):
 def score(
     reviews: Sequence[Review], *, target: float = DEFAULT_TARGET
 ) -> Tuple[List[int], ScoreSummary]:
-    """把一批批改结论算成最终分。
+    """只读复算历史批次的整批校准结果。新批次使用 combine_scores。
 
     :param reviews: canonical 形状的批改结论，顺序即输出的顺序。
     :param target: 整批目标均值，默认 91。

@@ -254,7 +254,7 @@ def test_summarise_counts_by_severity():
 
 # --- 命令行 -----------------------------------------------------------------
 
-def _synthetic_batch(tmp_path):
+def _synthetic_batch(tmp_path, *, score=91):
     import openpyxl
     import pymupdf
 
@@ -268,8 +268,8 @@ def _synthetic_batch(tmp_path):
     with pymupdf.open() as pdf:
         page = pdf.new_page()
         pdf.save(submitted / f"{stem}.pdf")
-        page.insert_text((50, 60), f"批改意见 最终得分：91 {SIGNATURE_NAME}", fontname="china-s")
-        page.insert_text((50, 100), "91", fontsize=16, color=(1, 0, 0))
+        page.insert_text((50, 60), f"批改意见 最终得分：{score} {SIGNATURE_NAME}", fontname="china-s")
+        page.insert_text((50, 100), str(score), fontsize=16, color=(1, 0, 0))
         pdf.save(graded / f"{stem}_批改.pdf")
 
     xlsx = tmp_path / "计算机网络实验报告成绩单.xlsx"
@@ -277,7 +277,7 @@ def _synthetic_batch(tmp_path):
     sheet = workbook.active
     assert sheet is not None
     sheet["A3"] = LABEL
-    sheet["D3"] = 91
+    sheet["D3"] = score
     workbook.save(xlsx)
     workbook.close()
     return submitted, graded, xlsx
@@ -290,6 +290,9 @@ def test_cli_does_not_truncate_fractional_scores_when_checking_pdf(tmp_path):
     from scripts.verify_batch import main
 
     submitted, graded, xlsx = _synthetic_batch(tmp_path)
+    (graded / "双轮结果.json").write_text(json.dumps([
+        {"sid": LABEL, "qwen3.6-flash": 88, "qwen3.7-plus": 93, "score": 91},
+    ]), encoding="utf-8")
     workbook = openpyxl.load_workbook(xlsx)
     sheet = workbook.active
     assert sheet is not None
@@ -301,6 +304,41 @@ def test_cli_does_not_truncate_fractional_scores_when_checking_pdf(tmp_path):
             "--experiment", "2"]
     assert main(args + ["--strict"]) == 1
     assert main(args) == 1
+
+
+def test_cli_requires_both_rounds_and_recomputes_before_accepting_outputs(tmp_path):
+    from scripts.verify_batch import main
+
+    submitted, graded, xlsx = _synthetic_batch(tmp_path, score=100)
+    args = ["--submitted", str(submitted), "--graded", str(graded), "--xlsx", str(xlsx),
+            "--experiment", "2", "--strict"]
+    path = graded / "双轮结果.json"
+    assert main(args) == 1
+    for content in ["{", "null", "[]", "{}"]:
+        path.write_text(content, encoding="utf-8")
+        assert main(args) == 1
+    row = {"sid": LABEL, "qwen3.6-flash": 94, "qwen3.7-plus": 100, "score": 100}
+    duplicated = json.dumps([row]).replace('"score": 100', '"score": 99, "score": 100')
+    path.write_text(duplicated, encoding="utf-8")
+    assert main(args) == 1
+    path.write_text(json.dumps([row]), encoding="utf-8")
+    assert main(args) == 0
+    # 只改第一轮使分差变为 5，PDF、成绩单、结果清单即使一致也应失败。
+    row["qwen3.6-flash"] = 95
+    path.write_text(json.dumps([row]), encoding="utf-8")
+    assert main(args) == 1
+
+
+def test_cli_cannot_bypass_round_results_with_historical_flags(tmp_path):
+    from scripts.verify_batch import main
+
+    submitted, graded, xlsx = _synthetic_batch(tmp_path)
+    args = ["--submitted", str(submitted), "--graded", str(graded), "--xlsx", str(xlsx),
+            "--experiment", "2", "--strict"]
+    assert main(args + ["--legacy-calibration"]) == 0
+    (graded / "双轮结果.json").write_text("null", encoding="utf-8")
+    for flags in (["--legacy-calibration"], ["--target-mean", "91"], ["--tolerance", "1"]):
+        assert main(args + flags) == 2
 
 
 def test_cli_honours_mean_tolerance(tmp_path, capsys):

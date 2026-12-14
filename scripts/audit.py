@@ -14,9 +14,10 @@ from fractions import Fraction
 from dataclasses import dataclass, field
 from typing import Dict, List, Mapping, Optional, Sequence
 
-FLOOR, CEILING = 70, 95
-DEFAULT_TARGET = 91.0
-TARGET_TOLERANCE = 0.5
+from .gradebook import SID_PATTERN
+from .score import (
+    CEILING, DEFAULT_TARGET, FLASH_MODEL, FLOOR, PLUS_MODEL, TARGET_TOLERANCE, combine_scores,
+)
 
 ERROR, WARNING, INFO = "error", "warning", "info"
 
@@ -90,6 +91,7 @@ def audit(
     target: float = DEFAULT_TARGET,
     tolerance: float = TARGET_TOLERANCE,
     graded_filenames: Optional[Sequence[str]] = None,
+    round_results: Optional[Sequence[object]] = None,
 ) -> List[Finding]:
     """检查一批批改产物。
 
@@ -100,9 +102,14 @@ def audit(
     :param tolerance: 本批均值与目标的允许偏差，含边界。
     :param graded_filenames: 批改目录里的全部文件名，用于发现"批改了但没有提交"。
         给 ``None`` 则跳过这项检查。
+    :param round_results: 双轮结果的逐份记录。仅历史校准批次传 None。
     :raises ValueError: 实验号越界，或批次为空。
     """
-    validate_mean_bounds(target, tolerance)
+    if round_results is None:
+        validate_mean_bounds(target, tolerance)
+        bounds = FLOOR, CEILING
+    else:
+        bounds = 0, 100
     if not 1 <= experiment <= 6:
         raise ValueError(f"实验号必须在 1-6，收到 {experiment}")
     if not batch:
@@ -139,7 +146,7 @@ def audit(
             ))
             continue
 
-        findings.extend(_check_cover(submission, sid))
+        findings.extend(_check_cover(submission, sid, bounds))
 
     # --- 重复学号 -------------------------------------------------------
     for sid, filenames in sorted(by_sid.items()):
@@ -170,8 +177,10 @@ def audit(
                 context=submission.filename,
             ))
 
-    # --- 整批均值（只算本批提交者）--------------------------------------
-    if submitter_scores:
+    # 双轮批次逐份复算合分。仅历史批次按本批提交者核对校准均值。
+    if round_results is not None:
+        findings.extend(_check_rounds(round_results, submitters, sheet))
+    elif submitter_scores:
         mean = statistics.mean(submitter_scores)
         # 用整数总分和输入参数的十进制值比较，避免小数边界因浮点舍入被拒绝。
         exact_mean = Fraction(sum(submitter_scores), len(submitter_scores))
@@ -211,7 +220,48 @@ def audit(
     return findings
 
 
-def _check_cover(submission: Submission, sid: str) -> List[Finding]:
+def _check_rounds(
+    rows: Sequence[object], submitters: Mapping[str, Submission], sheet: Mapping[str, int],
+) -> List[Finding]:
+    found = []
+    seen = set()
+    for number, row in enumerate(rows, start=1):
+        where = f"双轮结果第 {number} 条"
+        if not isinstance(row, dict):
+            found.append(Finding("invalid_round", ERROR, None, "双轮记录应为对象", where))
+            continue
+        sid = row.get("sid")
+        if not isinstance(sid, str) or not SID_PATTERN.fullmatch(sid):
+            found.append(Finding("invalid_round_sid", ERROR, None, "双轮结果缺少有效学号", where))
+            continue
+        if sid in seen:
+            found.append(Finding("duplicate_round", ERROR, sid, "双轮结果中学号重复", where))
+            continue
+        seen.add(sid)
+        if sid not in submitters:
+            found.append(Finding("orphan_round", ERROR, sid, "双轮结果没有对应提交", where))
+            continue
+        submission = submitters[sid]
+        try:
+            final = combine_scores(row[FLASH_MODEL], row[PLUS_MODEL])
+        except (KeyError, ValueError) as error:
+            found.append(Finding("invalid_round", ERROR, sid, f"双轮分数无效：{error}", where))
+            continue
+        if type(row.get("score")) is not int or row["score"] != final:
+            found.append(Finding("round_result_mismatch", ERROR, sid,
+                                 f"双轮结果里的最终得分应为 {final}", where))
+        if submission.graded and submission.graded.final_score != final:
+            found.append(Finding("round_pdf_mismatch", ERROR, sid,
+                                 f"PDF 与双轮复算得分 {final} 不一致", submission.filename))
+        if sid in sheet and sheet[sid] != final:
+            found.append(Finding("round_gradebook_mismatch", ERROR, sid,
+                                 f"成绩单与双轮复算得分 {final} 不一致", submission.filename))
+    for sid in sorted(submitters.keys() - seen):
+        found.append(Finding("missing_round", ERROR, sid, "提交缺少双轮结果", submitters[sid].filename))
+    return found
+
+
+def _check_cover(submission: Submission, sid: str, bounds: tuple[int, int]) -> List[Finding]:
     facts = submission.graded
     assert facts is not None
     found: List[Finding] = []
@@ -236,10 +286,11 @@ def _check_cover(submission: Submission, sid: str) -> List[Finding]:
     if facts.final_score is None:
         found.append(Finding("missing_score", ERROR, sid, "首页读不到「最终得分」", submission.filename))
     else:
-        if not FLOOR <= facts.final_score <= CEILING:
+        low, high = bounds
+        if not low <= facts.final_score <= high:
             found.append(Finding(
                 "score_out_of_range", ERROR, sid,
-                f"分数 {facts.final_score} 不在 [{FLOOR}, {CEILING}]", submission.filename,
+                f"分数 {facts.final_score} 不在 [{low}, {high}]", submission.filename,
             ))
         if facts.printed_score is None:
             found.append(Finding(

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""跑一个批次：读工作区 → 算分 → 盖章 → 写校准结果。
+"""跑一个批次：读工作区 → 算分 → 盖章 → 写双轮结果。
 
 默认只打印计划。指定 --apply 才写盘，拒绝写入已有批改副本的目录及已发布目录。
 
@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import re
+import statistics
 import sys
 from pathlib import Path
 
@@ -22,56 +23,47 @@ import pymupdf
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from scripts.batchio import ROUND_RESULTS
 from scripts.cover import CoverMarks, StampError, stamp
-from scripts.score import score
-from scripts.workspace import Entry, Note, Workspace, WorkspaceError, load_workspace
+from scripts.review_packet import input_digest
+from scripts.score import FLASH_MODEL, PLUS_MODEL, combine_scores, raw_score
+from scripts.workspace import Entry, Note, WorkspaceError, load_rounds
 
 # 已发布产物的目录名：实验1批改、实验2批改…
 PUBLISHED_DIR_PATTERN = re.compile(r"实验\s*[1-6]\s*批改")
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="跑一个批次：算分 + 盖章 + 写校准结果")
+    parser = argparse.ArgumentParser(description="跑一个批次：算分 + 盖章 + 写双轮结果")
     parser.add_argument("--workspace", required=True, type=Path, help="含 清点.json 与 复核草稿/")
     parser.add_argument("--source", required=True, type=Path, nargs="+",
                         help="原件 PDF 目录，可传多个班级和补批目录")
     parser.add_argument("--out", required=True, type=Path, help="输出目录（必须是新目录或空目录）")
     parser.add_argument("--signature", type=Path, help="手写签名 PNG")
-    parser.add_argument("--target-mean", type=float, default=91.0)
-    parser.add_argument("--allow-problems", action="store_true",
-                        help="干跑时收集问题并预览可用记录；有问题时禁止写盘")
-    parser.add_argument("--apply", action="store_true", help="真的写盘")
+    parser.add_argument("--apply", action="store_true", help="写入新的批改目录")
     args = parser.parse_args(argv)
 
     try:
-        workspace = load_workspace(args.workspace, strict=not args.allow_problems)
+        flash, plus = load_rounds(args.workspace)
     except WorkspaceError as error:
         print(f"[FAIL] 工作区不可用：{error}", file=sys.stderr)
-        print("       请修正草稿，排查时可用 --allow-problems 干跑。", file=sys.stderr)
         return 2
 
-    if workspace.problems:
-        print(f"[WARN] 工作区有 {len(workspace.problems)} 处问题（--allow-problems）：")
-        for problem in workspace.problems:
-            print(f"  - {problem}")
-        if args.apply:
-            print("[FAIL] 请修正工作区问题后再写盘。", file=sys.stderr)
-            return 2
-
-    try:
-        finals, params = score(workspace.reviews, target=args.target_mean)
-    except ValueError as error:
-        print(f"[FAIL] 算分失败：{error}", file=sys.stderr)
-        return 2
-
-    print(f"批次 {len(workspace)} 份 · 原始分均值 {params['raw_mean']} · "
-          f"最终分均值 {params['final_mean']}（目标 {params['target']}，"
-          f"偏差 {params['target_delta']:+}）· 撞上限 {params['n_at_ceiling']} 人")
+    rows = []
+    for entry, first, second in zip(plus.entries, flash.reviews, plus.reviews, strict=True):
+        a, b = raw_score(first), raw_score(second)
+        rows.append({"sid": entry.sid, FLASH_MODEL: a, PLUS_MODEL: b, "score": combine_scores(a, b)})
+    mean = statistics.mean(row["score"] for row in rows)
+    print(f"批次 {len(rows)} 份 · 双轮合分均值 {mean:.2f}（仅供观察）")
 
     # 开始写盘前确认所有原件都只有一个来源，避免把反馈写到错误的副本上。
     try:
-        sources = [_find_source(args.source, entry.filename) for entry in workspace.entries]
-    except (ValueError, FileNotFoundError) as error:
+        sources = [_find_source(args.source, entry.filename) for entry in plus.entries]
+        for entry, review, source in zip(plus.entries, plus.reviews, sources, strict=True):
+            current = input_digest(plus.root, entry.id, len(review.questions), source, entry.pages)
+            if current != entry.input_digest:
+                raise ValueError(f"{entry.id:03d} 原件或复核材料已变更，请重新核对两轮草稿")
+    except (ValueError, OSError) as error:
         print(f"[FAIL] {error}", file=sys.stderr)
         return 1
 
@@ -81,10 +73,12 @@ def main(argv=None) -> int:
 
     failures = []
     written = 0
-    for entry, final, source in zip(workspace.entries, finals, sources, strict=True):
+    for entry, row, source in zip(plus.entries, rows, sources, strict=True):
         try:
             with pymupdf.open(source) as document:
-                _render(document, args, entry, final)
+                if document.page_count != entry.pages:
+                    raise StampError("原件页数与清点不一致")
+                _render(document, args, entry, row)
                 if args.apply:
                     target = args.out / (Path(entry.filename).stem + "_批改.pdf")
                     document.save(target, garbage=3, deflate=True)
@@ -93,29 +87,34 @@ def main(argv=None) -> int:
             failures.append((entry.label, str(error)))
 
     if args.apply and not failures:
-        _write_calibration(args.out / "校准结果.json", workspace, finals)
-        print(f"写出 {written} 份批改副本、校准结果.json → {args.out}")
+        (args.out / ROUND_RESULTS).write_text(
+            json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        print(f"写出 {written} 份批改副本、{ROUND_RESULTS} → {args.out}")
     elif args.apply:
-        print(f"[FAIL] 批次未完成，已写出 {written} 份副本，未生成校准结果。")
+        print(f"[FAIL] 批次未完成，已写出 {written} 份副本，未生成双轮结果。")
     else:
-        print(f"干跑：将写出 {len(workspace)} 份（加 --apply 才落盘）。会失败的 {len(failures)} 份：")
+        print(f"干跑：共 {len(rows)} 份，其中 {len(failures)} 份失败。加 --apply 才写盘。")
 
     for label, message in failures:
         print(f"  [FAIL] {label} {message}")
     return 1 if failures else 0
 
 
-def _render(document: pymupdf.Document, args, entry: Entry, final: int) -> None:
+def _render(document: pymupdf.Document, args, entry: Entry, row: dict) -> None:
     from scripts.notes import add_notes
 
     # 先写正文批注：它可能因为放不下而需要回写到封面批改意见里。
     note_report = add_notes(document, entry.notes)
     comment = list(entry.comment_lines)
+    # 反馈沿用第二轮。合分改变其总分时，在封面说明差额。
+    if row["score"] != row[PLUS_MODEL]:
+        comment.append(f"两轮分别为{row[FLASH_MODEL]}分和{row[PLUS_MODEL]}分，取平均后四舍五入。")
     # 注释序号指回原草稿，不按页码或文字匹配，同页多条也能取到各自的坐标。
     comment.extend(_cover_feedback(entry.notes[index]) for _, index in note_report.annotations)
 
     marks = CoverMarks(
-        score=final,
+        score=row["score"],
         signature_png=str(args.signature) if args.signature else None,
         comment=tuple(comment) if comment else None,
     )
@@ -167,12 +166,6 @@ def _guard_output(out: Path) -> None:
             f"[FAIL] 输出目录已存在且非空：{resolved}\n"
             "换个新目录；本脚本不覆盖已有的批改产物。"
         )
-
-
-def _write_calibration(path: Path, workspace: Workspace, finals) -> None:
-    rows = [{"sid": entry.sid, "score": final}
-            for entry, final in zip(workspace.entries, finals)]
-    path.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":
