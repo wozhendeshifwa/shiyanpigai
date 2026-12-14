@@ -24,7 +24,7 @@ This repo is **single-context**: one glossary at the repo root, one ADR director
 └── (source code)
 ```
 
-There is no `CONTEXT-MAP.md` at the root and no per-subproject `CONTEXT.md`, because this repo has a single context — a root map would have nothing to point at. Nothing is scaffolded today: the root `CONTEXT.md` and `docs/adr/` are created lazily, only when the first term or decision is actually written down.
+There is no `CONTEXT-MAP.md` at the root and no per-subproject `CONTEXT.md`, because this repo has a single context — a root map would have nothing to point at. Update `CONTEXT.md` or `docs/adr/` when a term or decision has been resolved.
 
 This repo names its glossary `CONTEXT.md`, not `GLOSSARY.md`: wherever a skill says "the glossary" or `GLOSSARY.md`, read and write `CONTEXT.md` at the repo root instead.
 
