@@ -2,122 +2,103 @@
 # -*- coding: utf-8 -*-
 """校验一批实验报告的批改产物。
 
-检查：
-  1. 每份提交的 PDF 都有对应的「_批改.pdf」副本；
-  2. 批改副本首页含「批改意见」「最终得分」「徐海燕」，分数在 [70, 95]；
-  3. 成绩单对应实验列里，每个已交学生都有分，且与 PDF 上的分数一致；
-  4. 该列平均分在目标值 ±容差内。
+判定逻辑全在 `scripts/audit.py`（纯函数），文件读取在 `scripts/batchio.py`。
+本文件只做三件事：解析参数、把目录读成值、按 findings 决定退出码。
 
-任一检查失败以非零码退出。
+检查：
+  1. 每份提交都有对应的「_批改.pdf」副本，且文件名里的实验号与本次一致；
+  2. 批改副本首页含「批改意见」「最终得分」与教师签名，分数在 [70, 95]；
+  3. 封面「分数」格的红字与批改意见里的「最终得分」一致；
+  4. 成绩单对应实验列里，每个已交学生都有分，且与 PDF 上的分数一致；
+  5. 本批提交者的平均分在目标值 ±容差内。
+
+任一检查失败以非零码退出；`--strict` 下警告也算失败。
 
 用法：
   python scripts/verify_batch.py \
-      --submitted "C:\\...\\计网实验报告1" \
-      --graded    "C:\\...\\实验1批改" \
-      --xlsx      "C:\\...\\计算机网络实验报告成绩单.xlsx" \
+      --submitted <提交目录> [更多提交目录 ...] \
+      --graded <批改目录> \
+      --xlsx <成绩单路径> \
       --experiment 1 --target-mean 91
 """
 import argparse
 import glob
 import os
-import re
 import sys
 
-COL_BY_EXPERIMENT = {1: 3, 2: 4, 3: 5, 4: 6, 5: 7, 6: 8}
+# 文档里的调用方式是 `python scripts/verify_batch.py`，此时脚本所在目录才是
+# sys.path[0]，仓库根不在其中，`scripts` 包导入不了。直接跑时补上仓库根。
+if __package__ in (None, ""):
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from scripts.audit import DEFAULT_TARGET, ERROR, INFO, TARGET_TOLERANCE, WARNING, audit, summarise
 
 
-def fail(errors, msg):
-    errors.append(msg)
-
-
-def main():
-    ap = argparse.ArgumentParser(description="校验一批实验报告的批改产物")
-    ap.add_argument("--submitted", required=True, help="提交的 PDF 目录")
-    ap.add_argument("--graded", required=True, help="批改后的 PDF 目录")
-    ap.add_argument("--xlsx", required=True, help="成绩单 xlsx")
-    ap.add_argument("--experiment", type=int, default=1, choices=range(1, 7), help="第几个实验（1-6）")
-    ap.add_argument("--target-mean", type=float, default=91.0, help="目标平均分")
-    ap.add_argument("--tolerance", type=float, default=0.5, help="平均分允许偏差")
-    args = ap.parse_args()
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="校验一批实验报告的批改产物")
+    parser.add_argument("--submitted", required=True, nargs="+",
+                        help="提交的 PDF 目录，可传多个（5 班 + 6 班 + 补批）")
+    parser.add_argument("--graded", required=True, help="批改后的 PDF 目录")
+    parser.add_argument("--xlsx", required=True, help="成绩单 xlsx")
+    parser.add_argument("--experiment", type=int, default=1, choices=range(1, 7),
+                        help="第几个实验（1-6）")
+    parser.add_argument("--target-mean", type=float, default=DEFAULT_TARGET, help="目标平均分")
+    parser.add_argument("--tolerance", type=float, default=TARGET_TOLERANCE, help="平均分允许偏差")
+    parser.add_argument("--strict", action="store_true", help="警告也算失败")
+    args = parser.parse_args(argv)
 
     try:
-        import pymupdf
-        import openpyxl
-    except ImportError as e:
-        print(f"[FAIL] 缺少依赖：{e}。先执行 pip install pymupdf pypdf openpyxl", file=sys.stderr)
+        import pymupdf  # noqa: F401
+        import openpyxl  # noqa: F401
+    except ImportError as error:
+        print(f"[FAIL] 缺少依赖：{error}。先执行 pip install pymupdf pypdf openpyxl",
+              file=sys.stderr)
         return 2
 
-    errors = []
-    warnings = []
+    # batchio 导入时会加载 pymupdf，须先解析帮助参数并检查依赖。
+    from scripts.batchio import graded_filenames, read_gradebook, read_submissions
 
-    submitted = sorted(glob.glob(os.path.join(args.submitted, "*.pdf")))
-    if not submitted:
-        print(f"[FAIL] 提交目录里没有 PDF：{args.submitted}", file=sys.stderr)
-        return 2
+    for directory in args.submitted:
+        if not glob.glob(os.path.join(directory, "*.pdf")):
+            print(f"[FAIL] 提交目录里没有 PDF：{directory}", file=sys.stderr)
+            return 2
 
-    scores = {}
-    for path in submitted:
-        name = os.path.basename(path)
-        m = re.match(r"^(\d{12})[_-](.+?)[_-]实验(\d+)", name)
-        if not m:
-            warnings.append(f"文件名无法解析学号：{name}")
-            continue
-        sid = m.group(1)
-        graded = os.path.join(args.graded, os.path.splitext(name)[0] + "_批改.pdf")
-        if not os.path.exists(graded):
-            fail(errors, f"缺少批改副本：{os.path.basename(graded)}")
-            continue
+    submissions = read_submissions(args.submitted, args.graded)
+    gradebook = read_gradebook(args.xlsx)
+    findings = audit(
+        submissions,
+        gradebook,
+        experiment=args.experiment,
+        target=args.target_mean,
+        tolerance=args.tolerance,
+        graded_filenames=graded_filenames(args.graded),
+    )
 
-        page_text = pymupdf.open(graded)[0].get_text()
-        if "批改意见" not in page_text:
-            fail(errors, f"缺批改意见：{os.path.basename(graded)}")
-        if "徐海燕" not in page_text:
-            fail(errors, f"缺教师签名：{os.path.basename(graded)}")
-        sm = re.search(r"最终得分\s*[：:]\s*(\d+)", page_text)
-        if not sm:
-            fail(errors, f"缺最终得分：{os.path.basename(graded)}")
-            continue
-        score = int(sm.group(1))
-        if not 70 <= score <= 95:
-            fail(errors, f"分数越界 {score}：{os.path.basename(graded)}")
-        scores[sid] = score
+    counts = summarise(findings)
+    print(f"提交 {len(submissions)} 份，批改副本 {counts_total(findings, submissions)} 份")
+    for finding in findings:
+        if finding.severity in (ERROR, WARNING):
+            print(f"  {finding}")
+    for finding in findings:
+        if finding.severity == INFO:
+            print(f"  {finding}")
 
-    col = COL_BY_EXPERIMENT[args.experiment]
-    wb = openpyxl.load_workbook(args.xlsx, data_only=True)
-    ws = wb.active
-    sheet = {}
-    for row in ws.iter_rows(min_row=3, values_only=True):
-        sid = str(row[0]).strip() if row[0] is not None else ""
-        if re.fullmatch(r"\d{12}", sid):
-            sheet[sid] = row[col - 1]
-
-    for sid, score in scores.items():
-        if sid not in sheet:
-            fail(errors, f"成绩单里没有学号 {sid}")
-        elif sheet[sid] != score:
-            fail(errors, f"学号 {sid} 分数不一致：成绩单={sheet[sid]} PDF={score}")
-
-    vals = [v for v in sheet.values() if isinstance(v, (int, float))]
-    if not vals:
-        fail(errors, "成绩单该列没有任何分数")
-        mean = None
-    else:
-        mean = sum(vals) / len(vals)
-        if abs(mean - args.target_mean) > args.tolerance:
-            fail(errors, f"平均分 {mean:.2f} 偏离目标 {args.target_mean}（容差 ±{args.tolerance}）")
-
-    print(f"提交 {len(submitted)} 份，解析出 {len(scores)} 份，成绩单该列 {len(vals)} 个分数")
-    if mean is not None:
-        print(f"平均分：{mean:.2f}（目标 {args.target_mean} ±{args.tolerance}）")
-    for w in warnings:
-        print(f"[WARN] {w}")
-    if errors:
-        print(f"\n[FAIL] {len(errors)} 项问题：")
-        for e in errors:
-            print(f"  - {e}")
+    failed = counts[ERROR] > 0 or (args.strict and counts[WARNING] > 0)
+    if failed:
+        print(f"\n[FAIL] {counts[ERROR]} 项错误、{counts[WARNING]} 项警告")
         return 1
-    print("\n[OK] 全部检查通过")
+    if counts[WARNING]:
+        print(f"\n[OK] 全部检查通过（{counts[WARNING]} 项警告，未按 --strict 处理）")
+    else:
+        print("\n[OK] 全部检查通过")
     return 0
+
+
+def counts_total(findings, submissions):
+    """批改副本份数：提交里有副本的，加上没有对应提交的孤儿。"""
+    present = sum(1 for s in submissions if s.graded is not None)
+    orphans = sum(1 for f in findings if f.kind == "orphan_graded")
+    return present + orphans
 
 
 if __name__ == "__main__":

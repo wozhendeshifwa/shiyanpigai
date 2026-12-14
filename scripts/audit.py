@@ -79,6 +79,7 @@ def audit(
     *,
     experiment: int,
     target: float = DEFAULT_TARGET,
+    tolerance: float = TARGET_TOLERANCE,
     graded_filenames: Optional[Sequence[str]] = None,
 ) -> List[Finding]:
     """检查一批批改产物。
@@ -87,6 +88,7 @@ def audit(
     :param gradebook: 成绩单。
     :param experiment: 第几个实验（1-6）。
     :param target: 整批目标均值。
+    :param tolerance: 本批均值与目标的允许偏差，含边界。
     :param graded_filenames: 批改目录里的全部文件名，用于发现"批改了但没有提交"。
         给 ``None`` 则跳过这项检查。
     :raises ValueError: 实验号越界，或批次为空。
@@ -161,11 +163,11 @@ def audit(
     # --- 整批均值（只算本批提交者）--------------------------------------
     if submitter_scores:
         mean = statistics.mean(submitter_scores)
-        if abs(mean - target) > TARGET_TOLERANCE:
+        if abs(mean - target) > tolerance:
             findings.append(Finding(
                 kind="mean_off_target", severity=ERROR, subject=None,
                 message=f"本批（{len(submitter_scores)} 人）平均分 {mean:.2f}，"
-                        f"偏离目标 {target} 超过 ±{TARGET_TOLERANCE}",
+                        f"偏离目标 {target} 超过 ±{tolerance}",
             ))
 
     # --- 整列均值：观察值，不参与判定 -----------------------------------
