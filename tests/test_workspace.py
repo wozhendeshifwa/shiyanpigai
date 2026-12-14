@@ -1,0 +1,346 @@
+# -*- coding: utf-8 -*-
+"""`scripts.workspace` 的测试。
+
+工作区用小型的临时目录现造，不依赖真实批次；真实批次的回归在文件末尾，
+缺少配置时默认报错。
+"""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from scripts.score import raw_score
+from scripts.workspace import WorkspaceError, load_workspace
+
+
+def draft(entry_id=1, questions=(-2, 0, 0, 0, 0), record=0, layout=5, detail=10,
+          cover=("实验记录完整。",), notes=None, raw=None):
+    body = {
+        "id": entry_id,
+        "questions": list(questions),
+        "record": record,
+        "layout": layout,
+        "detail": detail,
+        "cover": list(cover) if cover is not None else None,
+        "notes": notes if notes is not None else [],
+    }
+    if cover is None:
+        body.pop("cover")
+    computed = 85 + record + sum(questions) + layout + detail
+    body["raw"] = computed if raw is None else raw
+    return body
+
+
+def make_workspace(tmp_path, roster, drafts):
+    (tmp_path / "清点.json").write_text(json.dumps(roster), encoding="utf-8")
+    folder = tmp_path / "复核草稿"
+    folder.mkdir()
+    for number, body in drafts.items():
+        (folder / f"{number:03d}.json").write_text(json.dumps(body), encoding="utf-8")
+    return tmp_path
+
+
+def roster_entry(entry_id=1, sid="000000001002", pages=11):
+    return {
+        "id": entry_id, "cls": 5, "sid": sid,
+        "filename": f"{sid}_样本_实验3报告.pdf", "pages": pages, "images": 27, "flags": [],
+    }
+
+
+# --- 正常路径 ---------------------------------------------------------------
+
+def test_loads_a_clean_workspace(tmp_path):
+    root = make_workspace(tmp_path, [roster_entry()], {1: draft()})
+    workspace = load_workspace(root)
+    assert len(workspace) == 1
+    assert workspace.problems == ()
+    assert workspace.reviews[0].record_level == "full"
+    assert workspace.reviews[0].questions == ("minor", "ok", "ok", "ok", "ok")
+    assert workspace.entries[0].comment_lines == ("实验记录完整。",)
+
+
+def test_entries_are_ordered_by_id(tmp_path):
+    roster = [roster_entry(i, sid=f"0000000010{i:02d}") for i in (3, 1, 2)]
+    drafts = {i: draft(i) for i in (1, 2, 3)}
+    workspace = load_workspace(make_workspace(tmp_path, roster, drafts))
+    assert [e.id for e in workspace.entries] == [1, 2, 3]
+
+
+def test_reviews_align_with_entries(tmp_path):
+    roster = [roster_entry(i, sid=f"0000000010{i:02d}") for i in (1, 2)]
+    drafts = {1: draft(1, record=0), 2: draft(2, record=-10)}
+    workspace = load_workspace(make_workspace(tmp_path, roster, drafts))
+    assert workspace.reviews[0].record_level == "full"
+    assert workspace.reviews[1].record_level == "empty"
+    assert workspace.entries[0].sid == "000000001001"
+
+
+# --- 校验：每条规则一个用例 ------------------------------------------------
+
+def test_missing_draft_is_reported(tmp_path):
+    root = make_workspace(tmp_path, [roster_entry(1), roster_entry(2)], {1: draft(1)})
+    with pytest.raises(WorkspaceError, match="002"):
+        load_workspace(root)
+
+
+def test_extra_draft_is_reported(tmp_path):
+    root = make_workspace(tmp_path, [roster_entry(1)], {1: draft(1), 2: draft(2)})
+    with pytest.raises(WorkspaceError, match="002"):
+        load_workspace(root)
+
+
+def test_id_mismatch_is_reported(tmp_path):
+    root = make_workspace(tmp_path, [roster_entry(1)], {1: draft(entry_id=9)})
+    with pytest.raises(WorkspaceError, match="id"):
+        load_workspace(root)
+
+
+def test_missing_record_is_an_error_not_a_zero(tmp_path):
+    """缺 record 曾与 record=0 无法区分，静默算出分数。现在必须报。"""
+    body = draft()
+    del body["record"]
+    root = make_workspace(tmp_path, [roster_entry()], {1: body})
+    with pytest.raises(WorkspaceError, match="record"):
+        load_workspace(root)
+
+
+def test_missing_cover_key_is_an_error(tmp_path):
+    root = make_workspace(tmp_path, [roster_entry()], {1: draft(cover=None)})
+    with pytest.raises(WorkspaceError, match="cover"):
+        load_workspace(root)
+
+
+def test_empty_cover_list_is_allowed(tmp_path):
+    """空数组是「有意不写」；缺键是「产出漏了」。两者不能混。"""
+    root = make_workspace(tmp_path, [roster_entry()], {1: draft(cover=())})
+    workspace = load_workspace(root)
+    assert workspace.entries[0].comment_lines == ()
+    assert workspace.problems == ()
+
+
+def test_unknown_question_points_reported(tmp_path):
+    root = make_workspace(tmp_path, [roster_entry()], {1: draft(questions=(0, -3, 0, 0, 0), raw=95)})
+    with pytest.raises(WorkspaceError, match=r"questions\[1\]"):
+        load_workspace(root)
+
+
+def test_unknown_record_level_reported(tmp_path):
+    root = make_workspace(tmp_path, [roster_entry()], {1: draft(record=-4)})
+    with pytest.raises(WorkspaceError, match="record"):
+        load_workspace(root)
+
+
+def test_bad_layout_reported(tmp_path):
+    root = make_workspace(tmp_path, [roster_entry()], {1: draft(layout=3)})
+    with pytest.raises(WorkspaceError, match="layout"):
+        load_workspace(root)
+
+
+def test_note_page_out_of_range_reported(tmp_path):
+    root = make_workspace(
+        tmp_path, [roster_entry(pages=5)],
+        {1: draft(notes=[[9, None, "批注"]])},
+    )
+    with pytest.raises(WorkspaceError, match="页码"):
+        load_workspace(root)
+
+
+def test_note_rect_must_be_null_or_four_tuple(tmp_path):
+    root = make_workspace(
+        tmp_path, [roster_entry()],
+        {1: draft(notes=[[2, [1, 2, 3], "批注"]])},
+    )
+    with pytest.raises(WorkspaceError, match="rect"):
+        load_workspace(root)
+
+
+def test_note_with_null_rect_is_fine(tmp_path):
+    root = make_workspace(
+        tmp_path, [roster_entry()],
+        {1: draft(notes=[[2, None, "批注"]])},
+    )
+    assert load_workspace(root).entries[0].notes[0].page == 2
+
+
+def test_raw_inconsistent_with_rubric_is_reported(tmp_path):
+    """批改人写的 raw 与细则重算不符：扣分和总分对不上。"""
+    root = make_workspace(tmp_path, [roster_entry()], {1: draft(raw=99)})
+    with pytest.raises(WorkspaceError, match="raw"):
+        load_workspace(root)
+
+
+def test_all_problems_reported_at_once(tmp_path):
+    body = draft()
+    body["layout"] = 3
+    del body["record"]
+    root = make_workspace(tmp_path, [roster_entry()], {1: body})
+    with pytest.raises(WorkspaceError) as caught:
+        load_workspace(root)
+    message = str(caught.value)
+    assert "layout" in message and "record" in message
+
+
+# --- strict=False -----------------------------------------------------------
+
+def test_permissive_mode_collects_instead_of_raising(tmp_path):
+    body = draft()
+    del body["cover"]
+    root = make_workspace(tmp_path, [roster_entry()], {1: body})
+    workspace = load_workspace(root, strict=False)
+    assert len(workspace) == 1
+    assert len(workspace.problems) == 1
+    assert "cover" in workspace.problems[0]
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("cover", None),
+    ("cover", "一行文字"),
+    ("cover", [None]),
+    ("notes", None),
+    ("notes", [[1]]),
+    ("notes", [None]),
+    ("notes", [[True, None, "批注"]]),
+    ("notes", [["页码", None, "批注"]]),
+    ("notes", [[1, [1, 2], "批注"]]),
+    ("notes", [[1, [0, 1, "x", 3], "批注"]]),
+    ("notes", [[1, [0, 1, float("inf"), 3], "批注"]]),
+    ("notes", [[1, [0, 1, 10**400, 3], "批注"]]),
+    ("notes", [[1, None, " "]]),
+])
+def test_bad_feedback_is_reported_without_constructing_invalid_values(tmp_path, field, value):
+    body = draft()
+    body[field] = value
+    root = make_workspace(tmp_path, [roster_entry()], {1: body})
+
+    with pytest.raises(WorkspaceError, match=field):
+        load_workspace(root)
+    workspace = load_workspace(root, strict=False)
+    assert any(field in issue for issue in workspace.problems)
+    assert len(workspace.reviews) == len(workspace.entries) == 1
+    assert workspace.entries[0].notes == ()
+    if field == "cover":
+        assert workspace.entries[0].comment_lines == ()
+
+
+def assert_invalid_entry_skipped(root, field):
+    with pytest.raises(WorkspaceError, match=field):
+        load_workspace(root)
+    workspace = load_workspace(root, strict=False)
+    assert any(field in issue for issue in workspace.problems)
+    assert [entry.id for entry in workspace.entries] == [2]
+    assert [review.report_id for review in workspace.reviews] == [workspace.entries[0].label]
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("id", True),
+    ("id", 2),
+    ("record", {}),
+    ("record", False),
+    ("layout", []),
+    ("layout", 5.0),
+    ("detail", {}),
+    ("questions", [0, []]),
+    ("questions", [-2, False]),
+    ("questions", None),
+])
+def test_malformed_scoring_fields_do_not_fabricate_a_review(tmp_path, field, value):
+    body = draft()
+    body[field] = value
+    roster = [roster_entry(), roster_entry(2, sid="000000001003")]
+    root = make_workspace(tmp_path, roster, {1: body, 2: draft(2)})
+    assert_invalid_entry_skipped(root, field)
+
+
+@pytest.mark.parametrize("body", [None, [], "不是对象"])
+def test_draft_must_be_an_object(tmp_path, body):
+    roster = [roster_entry(), roster_entry(2, sid="000000001003")]
+    root = make_workspace(tmp_path, roster, {1: body, 2: draft(2)})
+    assert_invalid_entry_skipped(root, "草稿")
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("id", []),
+    ("id", True),
+    ("id", "1"),
+    ("sid", None),
+    ("sid", "abc"),
+    ("cls", {}),
+    ("cls", "一班"),
+    ("filename", []),
+    ("filename", " "),
+    ("pages", True),
+    ("pages", 0),
+    ("pages", None),
+])
+def test_bad_roster_fields_are_not_coerced(tmp_path, field, value):
+    bad = roster_entry()
+    bad[field] = value
+    roster = [bad, roster_entry(2, sid="000000001003")]
+    root = make_workspace(tmp_path, roster, {1: draft(), 2: draft(2)})
+    assert_invalid_entry_skipped(root, field)
+
+
+def test_roster_collects_missing_fields_non_objects_and_ambiguous_ids(tmp_path):
+    roster = [
+        None, {"id": 3}, roster_entry(1), roster_entry(1, sid="000000001004"),
+        roster_entry(2, sid="000000001003"),
+    ]
+    root = make_workspace(tmp_path, roster, {1: draft(), 2: draft(2), 3: draft(3)})
+    with pytest.raises(WorkspaceError) as caught:
+        load_workspace(root)
+    workspace = load_workspace(root, strict=False)
+    for field in ("对象", "sid", "filename", "pages", "重复"):
+        assert field in str(caught.value)
+        assert any(field in issue for issue in workspace.problems)
+    assert [entry.id for entry in workspace.entries] == [2]
+    assert len(workspace.reviews) == 1
+
+
+@pytest.mark.parametrize("content", [b"\xff", b"{"])
+def test_corrupt_draft_does_not_hide_other_problems(tmp_path, content):
+    roster = [roster_entry(), roster_entry(2, sid="000000001003")]
+    root = make_workspace(tmp_path, roster, {1: draft(), 2: draft(2, cover=None)})
+    (root / "复核草稿" / "001.json").write_bytes(content)
+    with pytest.raises(WorkspaceError) as caught:
+        load_workspace(root)
+    workspace = load_workspace(root, strict=False)
+    for field in ("001.json", "cover"):
+        assert field in str(caught.value)
+        assert any(field in issue for issue in workspace.problems)
+    assert [entry.id for entry in workspace.entries] == [2]
+    assert len(workspace.reviews) == 1
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_unreadable_roster_is_always_a_workspace_error(tmp_path, strict):
+    (tmp_path / "清点.json").write_bytes(b"\xff")
+    with pytest.raises(WorkspaceError, match="清点"):
+        load_workspace(tmp_path, strict=strict)
+
+
+def test_unreadable_workspace_always_raises(tmp_path):
+    with pytest.raises(WorkspaceError):
+        load_workspace(tmp_path)          # 没有 清点.json
+    (tmp_path / "清点.json").write_text("[]", encoding="utf-8")
+    with pytest.raises(WorkspaceError):
+        load_workspace(tmp_path)          # 空数组
+    (tmp_path / "清点.json").write_text("not json", encoding="utf-8")
+    with pytest.raises(WorkspaceError):
+        load_workspace(tmp_path)
+
+
+# --- 真实批次回归 -----------------------------------------------------------
+
+@pytest.mark.real_data
+def test_real_lab3_workspace_is_clean(grading_data):
+    workspace = load_workspace(grading_data["lab3"], strict=False)
+    assert len(workspace) == 97
+    assert len(workspace.problems) == 0
+
+
+@pytest.mark.real_data
+def test_real_lab3_raw_matches_the_rubric(grading_data):
+    workspace = load_workspace(grading_data["lab3"])
+    assert len(workspace.reviews) == len(workspace.entries) > 0
+    assert all(0 < raw_score(review) <= 115 for review in workspace.reviews)
