@@ -173,6 +173,25 @@ def test_comment_lines_all_present():
 
 
 @needs_font
+def test_calibrated_score_replaces_all_stale_draft_score_lines(tmp_path):
+    from scripts.batchio import read_cover
+
+    path = tmp_path / "synthetic.pdf"
+    with make_cover() as document:
+        stamp(document, CoverMarks(
+            score=91, comment=["最终得分：70", "记录完整。", "最终得分: 78"],
+        ))
+        document.save(path)
+    with pymupdf.open(path) as saved:
+        text = saved[0].get_text()
+        assert isinstance(text, str)
+        assert text.count("最终得分") == 1
+        assert text.rstrip().endswith("最终得分：91")
+    facts = read_cover(str(path))
+    assert facts.final_score == facts.printed_score == 91
+
+
+@needs_font
 def test_comment_sits_between_signature_and_college():
     document = make_cover()
     report = stamp(document, CoverMarks(comment=["实验记录：完整"]))

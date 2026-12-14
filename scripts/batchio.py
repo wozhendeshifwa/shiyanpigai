@@ -21,7 +21,7 @@ COLUMN_BY_EXPERIMENT = gradebook.COLUMN_BY_EXPERIMENT
 FIRST_DATA_ROW = gradebook.FIRST_DATA_ROW
 
 # 文件名里的实验号：「学号_姓名_实验N报告.pdf」，分隔符有 _ 和 - 两种
-# （实测 289 份里 288 份用 `_`，1 份用 `-`）。
+# 同时支持下划线和短横线。
 NAME_PATTERN = re.compile(r"^(\d{12})[_-](.+?)[_-]实验\s*(\d+)")
 SCORE_PATTERN = re.compile(r"最终得分\s*[：:]\s*(\d+)")
 SIGNATURE_NAME = "徐海燕"
@@ -43,18 +43,29 @@ def read_cover(path: str) -> CoverFacts:
     document = pymupdf.open(path)
     try:
         page = document[0]
-        text = page.get_text()
+        text = page.get_text("text")
+        if not isinstance(text, str):
+            raise TypeError("PDF 封面文字格式异常")
         printed = _read_printed_score(page)
-        match = SCORE_PATTERN.search(text)
         return CoverFacts(
             has_comment=COMMENT_HEADER in text,
             has_signature=SIGNATURE_NAME in text,
-            final_score=int(match.group(1)) if match else None,
+            final_score=_final_score(text),
             printed_score=printed,
             page_count=document.page_count,
         )
     finally:
         document.close()
+
+
+def _final_score(text: str) -> Optional[int]:
+    """优先读取末尾独立的正式分数行，保留旧版行内写法。"""
+    for line in reversed(text.splitlines()):
+        match = SCORE_PATTERN.fullmatch(line.strip())
+        if match:
+            return int(match.group(1))
+    inline = SCORE_PATTERN.search(text)
+    return int(inline.group(1)) if inline else None
 
 
 def _read_printed_score(page) -> Optional[int]:

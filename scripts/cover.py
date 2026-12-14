@@ -304,13 +304,9 @@ def _draw_comment(page, lines: Sequence[str], score: Optional[int], override_top
     """
     body = list(lines)
     if score is not None:
-        # 正文回写可能提到「最终得分」，仅把独立的分数行移至末尾。
-        for i, line in enumerate(body):
-            if SCORE_PATTERN.fullmatch(line.strip()):
-                body.append(body.pop(i))
-                break
-        else:
-            body.append(f"最终得分：{score}")
+        # 只替换独立的旧分数行，保留反馈中引用的文字。
+        body = [line for line in body if not SCORE_PATTERN.fullmatch(line.strip())]
+        body.append(f"最终得分：{score}")
     text = "\n".join([COMMENT_HEADER, *body])
     margin = 96
     width = page.rect.width - 2 * margin
