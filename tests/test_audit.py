@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -221,15 +222,14 @@ def test_summarise_counts_by_severity():
 
 # --- 命令行 -----------------------------------------------------------------
 
-def test_cli_honours_mean_tolerance(tmp_path, capsys):
+def _synthetic_batch(tmp_path):
     import openpyxl
     import pymupdf
 
     from scripts.batchio import SIGNATURE_NAME
-    from scripts.verify_batch import main
 
     submitted = tmp_path / "submitted"
-    graded = tmp_path / "graded"
+    graded = tmp_path / "实验2批改"
     submitted.mkdir()
     graded.mkdir()
     stem = f"{LABEL}_样本_实验2报告"
@@ -240,13 +240,19 @@ def test_cli_honours_mean_tolerance(tmp_path, capsys):
         page.insert_text((50, 100), "91", fontsize=16, color=(1, 0, 0))
         pdf.save(graded / f"{stem}_批改.pdf")
 
-    xlsx = tmp_path / "book.xlsx"
+    xlsx = tmp_path / "计算机网络实验报告成绩单.xlsx"
     workbook = openpyxl.Workbook()
     workbook.active["A3"] = LABEL
     workbook.active["D3"] = 91
     workbook.save(xlsx)
     workbook.close()
+    return submitted, graded, xlsx
 
+
+def test_cli_honours_mean_tolerance(tmp_path, capsys):
+    from scripts.verify_batch import main
+
+    submitted, graded, xlsx = _synthetic_batch(tmp_path)
     args = ["--submitted", str(submitted), "--graded", str(graded), "--xlsx", str(xlsx),
             "--experiment", "2", "--target-mean", "90"]
     assert main(args + ["--tolerance", "2"]) == 0
@@ -272,6 +278,38 @@ def test_cli_without_dependencies():
     assert "Traceback" not in result.stderr
 
 
+def _run_private_test(root, node, *, absent=""):
+    env = dict(os.environ, GRADING_DATA_ROOT=str(root), GRADING_DATA_ABSENT=absent)
+    env.pop("PYTEST_ADDOPTS", None)
+    return subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", "-m", "pytest", "-p", "no:cacheprovider", "-q", node],
+        cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, encoding="utf-8",
+    )
+
+
+def test_private_regression_requires_data_unless_explicitly_absent(tmp_path):
+    node = "tests/test_score.py::test_lab3_adapter_round_trips"
+    missing = _run_private_test(tmp_path, node)
+    assert missing.returncode == 1
+    assert "详细内容已隐藏" in missing.stdout
+    skipped = _run_private_test(tmp_path, node, absent="1")
+    assert skipped.returncode == 0
+    assert "1 skipped" in skipped.stdout
+
+
+def test_private_regression_refuses_incomplete_submissions_and_masks_paths(tmp_path):
+    submitted, _, _ = _synthetic_batch(tmp_path)
+    private_folder = "private-path-sentinel"
+    (tmp_path / private_folder).mkdir()
+    config = {"lab2": ".", "lab3": ".", "submitted": {"2": [submitted.name, private_folder]}}
+    (tmp_path / "回归路径.json").write_text(json.dumps(config), encoding="utf-8")
+
+    result = _run_private_test(tmp_path, "tests/test_audit.py::test_real_batches_have_no_errors[2]")
+    assert result.returncode == 1
+    assert "详细内容已隐藏" in result.stdout
+    assert private_folder not in result.stdout + result.stderr
+
+
 # --- 真实三批回归 -----------------------------------------------------------
 
 @pytest.mark.real_data
@@ -280,14 +318,16 @@ def test_real_batches_have_no_errors(experiment, grading_data):
     from scripts.batchio import graded_filenames, read_gradebook, read_submissions
 
     directories = grading_data["submitted"][str(experiment)]
-    DATA = grading_data["root"]
-    xlsx = os.path.join(DATA, "计算机网络实验报告成绩单.xlsx")
+    assert directories and all(any(path.glob("*.pdf")) for path in directories)
+    root = grading_data["root"]
+    xlsx = root / "计算机网络实验报告成绩单.xlsx"
+    graded = root / f"实验{experiment}批改"
 
     findings = audit(
-        read_submissions(directories, os.path.join(DATA, f"实验{experiment}批改")),
-        read_gradebook(xlsx),
+        read_submissions(directories, str(graded)),
+        read_gradebook(str(xlsx)),
         experiment=experiment,
-        graded_filenames=graded_filenames(os.path.join(DATA, f"实验{experiment}批改")),
+        graded_filenames=graded_filenames(str(graded)),
     )
     errors = [f for f in findings if f.severity == ERROR]
     assert len(errors) == 0
