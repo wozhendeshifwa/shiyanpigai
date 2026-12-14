@@ -31,7 +31,7 @@ import sys
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from scripts.audit import DEFAULT_TARGET, ERROR, INFO, TARGET_TOLERANCE, WARNING, audit, summarise
+from scripts.audit import DEFAULT_TARGET, ERROR, INFO, TARGET_TOLERANCE, WARNING, audit, summarise, validate_mean_bounds
 
 
 def main(argv=None):
@@ -46,6 +46,10 @@ def main(argv=None):
     parser.add_argument("--tolerance", type=float, default=TARGET_TOLERANCE, help="平均分允许偏差")
     parser.add_argument("--strict", action="store_true", help="警告也算失败")
     args = parser.parse_args(argv)
+    try:
+        validate_mean_bounds(args.target_mean, args.tolerance)
+    except ValueError as error:
+        parser.error(str(error))
 
     try:
         import pymupdf  # noqa: F401

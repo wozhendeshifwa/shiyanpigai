@@ -8,7 +8,9 @@
 """
 from __future__ import annotations
 
+import math
 import statistics
+from fractions import Fraction
 from dataclasses import dataclass, field
 from typing import Dict, List, Mapping, Optional, Sequence
 
@@ -73,6 +75,13 @@ class Finding:
         return f"{tag} {self.message}{where}"
 
 
+def validate_mean_bounds(target: float, tolerance: float) -> None:
+    if not math.isfinite(target):
+        raise ValueError("目标均值必须是有限数")
+    if not math.isfinite(tolerance) or tolerance < 0:
+        raise ValueError("容差必须是非负有限数")
+
+
 def audit(
     batch: Sequence[Submission],
     gradebook: Gradebook,
@@ -93,6 +102,7 @@ def audit(
         给 ``None`` 则跳过这项检查。
     :raises ValueError: 实验号越界，或批次为空。
     """
+    validate_mean_bounds(target, tolerance)
     if not 1 <= experiment <= 6:
         raise ValueError(f"实验号必须在 1-6，收到 {experiment}")
     if not batch:
@@ -163,7 +173,9 @@ def audit(
     # --- 整批均值（只算本批提交者）--------------------------------------
     if submitter_scores:
         mean = statistics.mean(submitter_scores)
-        if abs(mean - target) > tolerance:
+        # 用整数总分和输入参数的十进制值比较，避免小数边界因浮点舍入被拒绝。
+        exact_mean = Fraction(sum(submitter_scores), len(submitter_scores))
+        if abs(exact_mean - Fraction(str(target))) > Fraction(str(tolerance)):
             findings.append(Finding(
                 kind="mean_off_target", severity=ERROR, subject=None,
                 message=f"本批（{len(submitter_scores)} 人）平均分 {mean:.2f}，"

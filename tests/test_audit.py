@@ -157,6 +157,38 @@ def test_mean_uses_submitters_not_whole_column():
     assert "column_mean" in kinds(findings)
 
 
+def test_decimal_tolerance_is_inclusive_for_both_target_and_mean():
+    assert "mean_off_target" not in kinds(
+        audit([submission()], book(), experiment=2, target=91.2, tolerance=0.2)
+    )
+    scores = {f"0000000020{i:02d}": (92 if i == 1 else 91) for i in range(1, 6)}
+    batch = [submission(f"{sid}_样本_实验2报告.pdf", sid=sid,
+                        graded=cover(final_score=points, printed_score=points))
+             for sid, points in scores.items()]
+    for tolerance, exceeds in ((0.2, False), (0.199999, True)):
+        result = audit(batch, book(scores), experiment=2, target=91, tolerance=tolerance)
+        assert ("mean_off_target" in kinds(result)) == exceeds
+
+
+@pytest.mark.parametrize("target,tolerance", [
+    (91, -0.5), (91, float("nan")), (91, float("inf")), (float("nan"), 0.5),
+])
+def test_mean_check_rejects_an_invalid_bound(target, tolerance):
+    with pytest.raises(ValueError):
+        audit([submission()], book(), experiment=2, target=target, tolerance=tolerance)
+
+
+@pytest.mark.parametrize("option,value", [
+    ("--tolerance", "-1"), ("--tolerance", "nan"), ("--target-mean", "inf"),
+])
+def test_cli_rejects_invalid_bounds_before_reading_input(option, value):
+    from scripts.verify_batch import main
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--submitted", "empty", "--graded", "empty", "--xlsx", "empty", option, value])
+    assert exc.value.code == 2
+
+
 def test_mean_off_target_uses_submitters():
     batch = [submission(f"0000000020{i:02d}_样本_实验2报告.pdf", sid=f"0000000020{i:02d}",
                         graded=cover(final_score=70, printed_score=70))
